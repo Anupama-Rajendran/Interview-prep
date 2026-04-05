@@ -1,0 +1,31 @@
+John Smith
+Senior Software Engineer | john.smith@email.com | github.com/johnsmith
+
+SUMMARY
+Software engineer with 5 years of experience building scalable web applications.
+Strong background in Python, React, and cloud infrastructure. Led teams of 3-5 engineers.
+
+EXPERIENCE
+
+Senior Software Engineer — TechCorp Inc (2021–Present)
+- Led development of microservices architecture serving 2M+ users
+- Built React dashboard reducing customer support tickets by 30%
+- Mentored 3 junior engineers through code reviews and pair programming
+- Implemented CI/CD pipeline reducing deployment time from 2 hours to 15 minutes
+
+Software Engineer — StartupXYZ (2019–2021)
+- Developed REST APIs using Python/FastAPI handling 500k daily requests
+- Migrated legacy PostgreSQL schema improving query performance by 40%
+- Collaborated cross-functionally with product and design teams
+
+SKILLS
+Languages: Python, JavaScript, TypeScript, SQL
+Frameworks: React, FastAPI, Django, Node.js
+Infrastructure: Docker, Kubernetes, AWS (EC2, RDS, S3), Terraform
+Tools: Git, PostgreSQL, MongoDB, Redis, Kafka
+
+EDUCATION
+Bachelor of Science in Computer Science — State University (2019)
+
+CERTIFICATIONS
+AWS Certified Developer – Associate (2022)

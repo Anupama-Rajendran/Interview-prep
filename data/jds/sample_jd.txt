@@ -1,0 +1,34 @@
+Position: Senior Backend Engineer
+Company: Acme Technologies
+Location: Remote (US)
+
+About the Role:
+We are looking for a Senior Backend Engineer to join our platform team and help us
+scale our infrastructure to serve 10 million users.
+
+Responsibilities:
+- Design and build scalable backend services using Python and FastAPI
+- Lead technical design reviews and mentor junior engineers
+- Collaborate with product managers to define technical requirements
+- Own the reliability and performance of core platform services
+- Drive adoption of best practices: testing, code review, documentation
+
+Required Skills:
+- Python (5+ years)
+- PostgreSQL, Redis
+- Docker, Kubernetes
+- REST API design
+- System design and distributed systems
+- Git, CI/CD pipelines
+
+Nice to Have:
+- AWS or GCP experience
+- Kafka or similar message queues
+- GraphQL
+- Experience with high-traffic systems (1M+ users)
+
+Compensation:
+$140,000 – $180,000 USD annually + equity + benefits
+
+Work Authorization:
+Must be authorized to work in the United States.
