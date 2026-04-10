@@ -24,6 +24,9 @@ tenacity>=9.0.0                    # Retry logic with exponential backoff
 structlog>=24.0.0                  # Structured JSON logging
 python-ulid>=2.0.0                 # Unique session ID generation
 
+# ── Web Search MCP (optional — requires BRAVE_API_KEY in .env) ───────────────
+httpx>=0.27.0                      # HTTP client for Brave Search REST API
+
 # ── Voice (optional — requires OPENAI_API_KEY in .env) ───────────────────────
 openai>=1.0.0                      # Whisper STT + TTS API
 audio-recorder-streamlit>=0.0.8    # In-browser mic recorder component

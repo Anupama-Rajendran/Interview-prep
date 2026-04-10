@@ -63,6 +63,16 @@ class TechnicalAgent(BaseAgent):
         else:
             template = self._default_template()
 
+        # Optional tech stack hints from web search enrichment
+        ctx = jd.get("company_context", {})
+        tech_context_text = ""
+        if ctx.get("tech_stack_hints"):
+            extra = ", ".join(ctx["tech_stack_hints"])
+            tech_context_text = (
+                f"\nAdditional tech stack observed in company research: {extra}\n"
+                "Prioritise these when choosing which skills to probe."
+            )
+
         return template.format(
             job_title=jd.get("job_title", "the role"),
             required_skills=", ".join(jd.get("required_skills", [])),
@@ -71,7 +81,7 @@ class TechnicalAgent(BaseAgent):
             topics_already_covered=", ".join(memory.topics_covered) or "none",
             strong_topics=", ".join(memory.strong_areas_flagged) or "none identified yet",
             hm_handoff=handoff_text or "No Hiring Manager handoff available.",
-        )
+        ) + tech_context_text
 
     def _default_template(self) -> str:
         return """You are a Senior Technical Expert assessing a candidate for {job_title}.

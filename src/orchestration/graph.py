@@ -45,6 +45,7 @@ from src.agents.technical_agent import TechnicalAgent
 from src.agents.feedback_agent import FeedbackAgent
 from src.memory.state import InterviewState, AgentName, SessionStatus
 from src.tools.parser import parse_resume, parse_job_description
+from src.tools.web_search import enrich_jd_with_company_context, is_search_available
 
 logger = structlog.get_logger()
 
@@ -97,6 +98,15 @@ def node_parse_documents(state: InterviewState) -> dict:
         if fallback_skills:
             jd_data["required_skills"] = fallback_skills
             logger.info("jd_skills_fallback_to_form_input", count=len(fallback_skills))
+
+    # ── Web search enrichment (optional — requires BRAVE_API_KEY) ─────────────
+    # Adds company_context to jd_data so agents can ask company-specific
+    # questions. Silently skipped if the key is absent or the search fails.
+    if is_search_available():
+        logger.info("enriching_jd_with_web_search")
+        jd_data = enrich_jd_with_company_context(jd_data)
+    else:
+        logger.info("web_search_skipped", reason="BRAVE_API_KEY not set")
 
     return {
         "resume_data": resume_data,

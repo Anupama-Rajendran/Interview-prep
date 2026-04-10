@@ -65,6 +65,19 @@ class HRAgent(BaseAgent):
         covered = ", ".join(memory.topics_covered) if memory.topics_covered else "none yet"
         preferences = str(memory.candidate_preferences) if memory.candidate_preferences else "none recorded"
 
+        # Optional company context from web search enrichment
+        ctx = jd.get("company_context", {})
+        company_context_text = ""
+        if ctx:
+            summary       = ctx.get("summary", "")
+            culture       = ", ".join(ctx.get("culture_hints", []))
+            company_context_text = (
+                f"\nCompany context (from web research):\n"
+                f"  Summary  : {summary[:300]}\n"
+                f"  Culture  : {culture or 'not found'}\n"
+                "Use this to ask company-specific questions about culture fit and motivation."
+            )
+
         return template.format(
             job_title=jd.get("job_title", "the role"),
             required_skills=", ".join(jd.get("required_skills", [])),
@@ -72,7 +85,7 @@ class HRAgent(BaseAgent):
             experience_years=resume.get("experience_years", "unknown"),
             topics_already_covered=covered,
             recorded_preferences=preferences,
-        )
+        ) + company_context_text
 
     def _default_template(self) -> str:
         return """You are a professional HR Specialist conducting the first round of an interview for {job_title}.
