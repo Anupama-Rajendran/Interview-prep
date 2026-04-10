@@ -44,10 +44,12 @@ def _get_graph():
 
 def _apply_pending_interrupt(state: InterviewState, config: dict) -> InterviewState:
     """
-    When a node pauses at interrupt(), its local state changes are not yet
-    committed to the graph. The interrupt value carries the full local history
-    and pending question. Inject them into the returned state so the UI can
-    display the question immediately.
+    With the ask/wait node architecture, node_ask commits the question to the
+    checkpoint BEFORE node_wait calls interrupt(). So the question is already
+    in `state["conversation_history"]` when invoke() returns.
+
+    This function is kept as a safety net: it reads the interrupt value to
+    sync current_agent and current_question_index in case they differ.
     """
     graph = _get_graph()
     try:
@@ -55,9 +57,8 @@ def _apply_pending_interrupt(state: InterviewState, config: dict) -> InterviewSt
         for task in (snapshot.tasks or []):
             for intr in (task.interrupts or []):
                 val = intr.value
-                if isinstance(val, dict) and "history" in val:
+                if isinstance(val, dict):
                     state = dict(state)
-                    state["conversation_history"] = val["history"]
                     if "agent" in val:
                         state["current_agent"] = val["agent"]
                     if "question_index" in val:

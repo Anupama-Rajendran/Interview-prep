@@ -80,6 +80,10 @@ class AgentMemory:
     questions_asked: list[str] = field(default_factory=list)   # exact text
     last_error: Optional[str] = None
     retry_count: int = 0
+    # Accumulated scores across wait-node calls (keyed: clarity/relevance/confidence/count)
+    score_accumulator: dict = field(
+        default_factory=lambda: {"clarity": 0.0, "relevance": 0.0, "confidence": 0.0, "count": 0}
+    )
 
     def has_asked(self, question: str) -> bool:
         """Fuzzy check — avoids asking semantically similar questions."""

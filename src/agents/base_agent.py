@@ -26,7 +26,6 @@ from typing import Any, Optional
 
 import anthropic
 import structlog
-from langgraph.errors import GraphInterrupt
 from tenacity import (
     retry,
     retry_if_exception_type,
@@ -109,6 +108,10 @@ class BaseAgent(ABC):
         mem.questions_asked = raw.get("questions_asked", [])
         mem.last_error = raw.get("last_error")
         mem.retry_count = raw.get("retry_count", 0)
+        mem.score_accumulator = raw.get(
+            "score_accumulator",
+            {"clarity": 0.0, "relevance": 0.0, "confidence": 0.0, "count": 0},
+        )
         return mem
 
     def save_memory(self, state: InterviewState, memory: AgentMemory) -> dict:
@@ -123,6 +126,7 @@ class BaseAgent(ABC):
             "questions_asked": memory.questions_asked,
             "last_error": memory.last_error,
             "retry_count": memory.retry_count,
+            "score_accumulator": memory.score_accumulator,
         }
         return {"agent_memories": updated_memories}
 
@@ -200,37 +204,23 @@ class BaseAgent(ABC):
         memory.remember_question(fallback)
         return fallback, memory
 
-    # ── LangGraph node entry point ─────────────────────────────────────────────
+    # ── LangGraph node entry points ───────────────────────────────────────────
+    # Graph calls run_ask() and run_wait() via dedicated node functions.
+    # Both are wrapped in try/except by the graph node so failures are graceful.
 
-    def run(self, state: InterviewState) -> dict:
+    def run_ask(self, state: InterviewState) -> dict:
         """
-        LangGraph node function.
+        Generate the next question and commit it to state (no interrupt).
+        Graph node: node_<agent>_ask → called once per question.
+        """
+        raise NotImplementedError(f"{self.__class__.__name__} must implement run_ask()")
 
-        Called by the orchestrator. Returns a partial state update dict.
-        On unrecoverable failure, logs error and returns a graceful degradation
-        state rather than raising (so LangGraph doesn't crash the whole session).
+    def run_wait(self, state: InterviewState) -> dict:
         """
-        self.log.info("agent_start", session=state["session_id"], status=state["status"])
-        try:
-            result = self._run_round(state)
-            self.log.info("agent_complete", session=state["session_id"])
-            return result
-        except GraphInterrupt:
-            raise  # Must propagate so LangGraph can pause the graph at interrupt()
-        except AgentError as e:
-            self.log.error("agent_failed_all_retries", error=str(e))
-            return self._build_failure_state(state, str(e))
-        except Exception as e:
-            self.log.exception("agent_unexpected_error", error=str(e))
-            return self._build_failure_state(state, f"Unexpected: {e}")
-
-    @abstractmethod
-    def _run_round(self, state: InterviewState) -> dict:
+        Call interrupt() to pause for user answer, then evaluate and update state.
+        Graph node: node_<agent>_wait → resumes when user submits an answer.
         """
-        Core round logic. Called by run(). Must return partial state update.
-        Subclasses implement their full question-answer loop here.
-        """
-        ...
+        raise NotImplementedError(f"{self.__class__.__name__} must implement run_wait()")
 
     def _build_failure_state(self, state: InterviewState, error_msg: str) -> dict:
         """

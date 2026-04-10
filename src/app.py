@@ -31,7 +31,14 @@ from src.orchestrator import (
     get_current_question,
     is_complete,
 )
+from src.memory.state import AgentName
 from src.tools.evaluator import score_to_label, score_to_grade
+from src.tools.voice import (
+    is_voice_available,
+    transcribe_audio,
+    text_to_speech,
+    audio_to_html,
+)
 
 # ── Page config ────────────────────────────────────────────────────────────────
 st.set_page_config(
@@ -92,6 +99,11 @@ def init_state():
         "screen": "setup",          # "setup" | "interview" | "feedback"
         "chat_display": [],         # [(role, agent, content)]
         "processing": False,
+        # ── Voice ──────────────────────────────────────────────────────────
+        "voice_mode": False,        # voice on/off toggle
+        "voice_transcript": None,   # pending transcribed answer awaiting review
+        "last_audio_hash": None,    # dedup guard — avoid re-processing same audio
+        "last_tts_hash": None,      # dedup guard — avoid re-playing same question
     }
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -150,6 +162,20 @@ def render_sidebar():
                     for f in failed:
                         st.markdown(f"- {AGENT_CONFIG.get(f, {}).get('label', f)}")
 
+        # Voice mode toggle
+        st.divider()
+        st.markdown("#### 🎙️ Voice Mode")
+        if is_voice_available():
+            voice_on = st.toggle("Enable voice", value=st.session_state.voice_mode)
+            if voice_on != st.session_state.voice_mode:
+                st.session_state.voice_mode = voice_on
+                st.session_state.last_tts_hash = None   # re-play on mode switch
+                st.rerun()
+            if st.session_state.voice_mode:
+                st.caption("Agents speak their questions. Reply by mic or text.")
+        else:
+            st.caption("Add `OPENAI_API_KEY` to `.env` to enable voice mode.")
+
         # Resume session input
         st.divider()
         st.markdown("#### Restore a session")
@@ -177,6 +203,170 @@ def _restore_session(session_id: str):
         st.rerun()
     else:
         st.error("Session not found.")
+
+
+# ── Voice helpers ──────────────────────────────────────────────────────────────
+
+def _autoplay_latest_question(state: dict) -> None:
+    """
+    TTS the most recent agent message and autoplay it in the browser.
+    Uses a hash dedup guard so the audio only plays once per new question —
+    not on every Streamlit re-render.
+    """
+    if not st.session_state.voice_mode:
+        return
+
+    history = state.get("conversation_history", [])
+    agent_msgs = [m for m in history if m["role"] == "agent"]
+    if not agent_msgs:
+        return
+
+    latest = agent_msgs[-1]
+    content = latest["content"]
+    agent   = latest.get("agent", "hr_specialist")
+    q_hash  = hash(content)
+
+    if st.session_state.last_tts_hash == q_hash:
+        return  # already played
+
+    try:
+        with st.spinner("🔊 Generating audio..."):
+            audio_bytes = text_to_speech(content, agent)
+        st.markdown(audio_to_html(audio_bytes, autoplay=True), unsafe_allow_html=True)
+        st.session_state.last_tts_hash = q_hash
+    except Exception as e:
+        st.warning(f"Voice playback unavailable: {e}")
+
+
+def _render_voice_input(state: dict) -> None:
+    """
+    Render the voice input UI: mic recorder + editable transcript + submit.
+    Falls back gracefully to a text field if recording is skipped.
+    """
+    from audio_recorder_streamlit import audio_recorder
+
+    col_mic, col_answer = st.columns([1, 4])
+
+    with col_mic:
+        st.markdown("**🎤 Speak**")
+        audio_bytes = audio_recorder(
+            text="",
+            recording_color="#e87070",
+            neutral_color="#6aa36f",
+            icon_name="microphone",
+            icon_size="2x",
+            pause_threshold=2.5,
+        )
+
+    # ── Debug info (remove once mic is confirmed working) ──────────────────
+    with st.expander("🔧 Mic debug", expanded=False):
+        st.write("audio_bytes received:", len(audio_bytes) if audio_bytes else "None")
+        st.write("last_audio_hash:", st.session_state.last_audio_hash)
+        st.write("voice_transcript:", st.session_state.voice_transcript or "(cleared)")
+
+    # Transcribe only if new audio arrived (hash guard)
+    if audio_bytes:
+        audio_hash = hash(audio_bytes)
+        if audio_hash != st.session_state.last_audio_hash:
+            st.session_state.last_audio_hash = audio_hash
+            if len(audio_bytes) < 5000:
+                # Too short to be a real answer — likely silence or noise
+                st.warning("Recording too short — please speak your answer clearly and try again.")
+            else:
+                with st.spinner("Transcribing your answer..."):
+                    try:
+                        transcript = transcribe_audio(audio_bytes)
+                        if len(transcript.strip()) < 5:
+                            st.warning("Could not detect speech. Please try again or type your answer below.")
+                        else:
+                            st.session_state.voice_transcript = transcript
+                    except Exception as e:
+                        st.error(f"Transcription failed: {e}")
+
+    with col_answer:
+        if st.session_state.voice_transcript:
+            # Use a key tied to the transcript so Streamlit creates a fresh
+            # widget each time a new recording arrives (prevents stale value).
+            transcript_key = f"voice_edit_{hash(st.session_state.voice_transcript)}"
+            edited = st.text_area(
+                "Your answer — edit if needed, then submit:",
+                value=st.session_state.voice_transcript,
+                height=100,
+                key=transcript_key,
+            )
+            btn_col, discard_col = st.columns([2, 1])
+            with btn_col:
+                submit_disabled = st.session_state.processing or len(edited.strip()) < 5
+                if st.button("✅ Submit Answer", type="primary", key="voice_submit",
+                             disabled=submit_disabled):
+                    answer_to_send = edited.strip()
+                    # Clear transcript + its widget state before rerun
+                    st.session_state.voice_transcript = None
+                    st.session_state.last_audio_hash  = None
+                    st.session_state.pop(transcript_key, None)
+                    _process_answer(answer_to_send, state)
+            with discard_col:
+                if st.button("🗑️ Discard", key="voice_discard"):
+                    st.session_state.voice_transcript = None
+                    st.session_state.last_audio_hash  = None
+                    st.session_state.pop(transcript_key, None)
+                    st.rerun()
+        else:
+            # Text fallback when mic is not used
+            text_ans = st.text_input(
+                "Or type your answer:",
+                key="voice_text_fallback",
+                placeholder="Type here if you prefer not to speak...",
+            )
+            if st.button("Submit", key="voice_text_submit",
+                         disabled=st.session_state.processing) and text_ans.strip():
+                # Clear the text input widget state after submit
+                st.session_state.pop("voice_text_fallback", None)
+                _process_answer(text_ans.strip(), state)
+
+
+def _process_answer(answer: str, state: dict) -> None:
+    """Shared submission logic used by both text and voice input paths."""
+    if not answer.strip() or st.session_state.processing:
+        return  # Guard: never submit empty or while already processing
+    st.session_state.processing = True
+    # Only append if this exact answer isn't already the last user message
+    # (guards against duplicate display on Streamlit re-renders).
+    last_user = next(
+        (e for e in reversed(st.session_state.chat_display) if e[0] == "user"), None
+    )
+    if last_user is None or last_user[2] != answer:
+        st.session_state.chat_display.append(("user", None, answer))
+
+    with st.spinner("The panel is reviewing your answer..."):
+        try:
+            new_state = submit_answer(st.session_state.session_id, answer)
+            st.session_state.interview_state = new_state
+            st.session_state.last_tts_hash   = None  # allow next question to play
+
+            for msg in new_state["conversation_history"]:
+                if msg["role"] == "agent":
+                    entry = (msg["role"], msg.get("agent"), msg["content"])
+                    if entry not in st.session_state.chat_display:
+                        st.session_state.chat_display.append(entry)
+
+            # Switch to feedback screen when the interview is over.
+            # is_complete() checks status=="completed", but if FeedbackAgent
+            # crashed the status may not have been set — fall back to checking
+            # whether the feedback_report exists or the coach is in failed_agents.
+            feedback_done = (
+                is_complete(new_state)
+                or new_state.get("feedback_report") is not None
+                or AgentName.FEEDBACK.value in new_state.get("failed_agents", [])
+            )
+            if feedback_done:
+                st.session_state.screen = "feedback"
+
+        except Exception as e:
+            st.error(f"Error processing answer: {e}")
+
+    st.session_state.processing = False
+    st.rerun()
 
 
 # ── Screen: Setup ──────────────────────────────────────────────────────────────
@@ -300,41 +490,17 @@ def render_interview():
                 with st.chat_message("user", avatar="🧑"):
                     st.markdown(content)
 
-    # Answer input
+    # Auto-play the latest agent question when voice mode is on
+    _autoplay_latest_question(state)
+
+    # Answer input — voice or text depending on mode
     if not is_complete(state):
-        answer = st.chat_input("Type your answer here...", disabled=st.session_state.processing)
-
-        if answer:
-            st.session_state.processing = True
-
-            # Add user message to display immediately
-            st.session_state.chat_display.append(("user", None, answer))
-
-            with st.spinner("The panel is reviewing your answer..."):
-                try:
-                    new_state = submit_answer(st.session_state.session_id, answer)
-                    st.session_state.interview_state = new_state
-
-                    # Add new agent messages to display
-                    existing_count = len([m for m in new_state["conversation_history"]
-                                          if m["role"] != "user"]) - \
-                                     len([m for m in state["conversation_history"]
-                                          if m["role"] != "user"])
-
-                    for msg in new_state["conversation_history"]:
-                        if msg["role"] == "agent":
-                            entry = (msg["role"], msg.get("agent"), msg["content"])
-                            if entry not in st.session_state.chat_display:
-                                st.session_state.chat_display.append(entry)
-
-                    if is_complete(new_state):
-                        st.session_state.screen = "feedback"
-
-                except Exception as e:
-                    st.error(f"Error processing answer: {e}")
-
-            st.session_state.processing = False
-            st.rerun()
+        if st.session_state.voice_mode:
+            _render_voice_input(state)
+        else:
+            answer = st.chat_input("Type your answer here...", disabled=st.session_state.processing)
+            if answer:
+                _process_answer(answer, state)
     else:
         st.success("Interview complete! 🎉")
         if st.button("View Feedback Report →", type="primary"):
@@ -346,8 +512,39 @@ def render_interview():
 def render_feedback():
     state = st.session_state.interview_state
 
-    if not state or not state.get("feedback_report"):
+    if not state:
         st.warning("No feedback report available yet.")
+        return
+
+    if not state.get("feedback_report"):
+        # Feedback generation failed — show a degraded summary from raw scores
+        st.markdown("## 📊 Interview Complete")
+        st.error(
+            "The feedback report couldn't be generated this time "
+            "(the AI coach hit an error). Here's your score summary:"
+        )
+        scores = state.get("scores", {})
+        if scores:
+            cols = st.columns(len(scores))
+            for i, (agent_key, sc) in enumerate(scores.items()):
+                cfg = AGENT_CONFIG.get(agent_key, {"label": agent_key, "emoji": "🤖"})
+                with cols[i]:
+                    st.metric(
+                        f"{cfg['emoji']} {cfg['label']}",
+                        f"{sc.get('overall', 'N/A')}/10",
+                    )
+        else:
+            st.info("No scores recorded.")
+        error_log = state.get("error_log", [])
+        if error_log:
+            with st.expander("🔍 Error details"):
+                for entry in error_log:
+                    st.code(f"[{entry.get('agent')}] {entry.get('error')}")
+        if st.button("🔄 Start a New Interview", type="primary"):
+            for key in ["session_id", "interview_state", "chat_display"]:
+                st.session_state[key] = None if key != "chat_display" else []
+            st.session_state.screen = "setup"
+            st.rerun()
         return
 
     report = state["feedback_report"]
@@ -356,15 +553,24 @@ def render_feedback():
     st.caption(f"Session `{st.session_state.session_id}`")
 
     # ── Overall score ──────────────────────────────────────────────────────────
-    col1, col2, col3, col4 = st.columns(4)
-    with col1:
-        st.metric("Overall Score", f"{report.get('overall_score', 0)}/10")
-    with col2:
-        st.metric("Grade", score_to_grade(report.get("overall_score", 0)))
-    with col3:
-        st.metric("Hire Recommendation", report.get("hire_recommendation", "N/A").replace("_", " ").title())
-    with col4:
-        st.metric("Communication", f"{report.get('communication_score', 0)}/10")
+    # Build metric cards — only show Technical/Leadership scores when assessed
+    metric_items = [
+        ("Overall Score",       f"{report.get('overall_score', 0)}/10"),
+        ("Grade",               score_to_grade(report.get("overall_score", 0))),
+        ("Hire Recommendation", report.get("hire_recommendation", "N/A").replace("_", " ").title()),
+        ("Communication",       f"{report.get('communication_score', 0)}/10"),
+    ]
+    tech_score = report.get("technical_score")
+    lead_score = report.get("leadership_score")
+    if tech_score is not None:
+        metric_items.append(("Technical", f"{tech_score}/10"))
+    if lead_score is not None:
+        metric_items.append(("Leadership", f"{lead_score}/10"))
+
+    metric_cols = st.columns(len(metric_items))
+    for col, (label, value) in zip(metric_cols, metric_items):
+        with col:
+            st.metric(label, value)
 
     st.info(report.get("recommendation_reason", ""))
     st.divider()
@@ -372,15 +578,30 @@ def render_feedback():
     # ── Round breakdown ────────────────────────────────────────────────────────
     st.markdown("### Round Breakdown")
     breakdown = report.get("round_breakdown", {})
-    cols = st.columns(3)
-    for idx, (agent_key, label) in enumerate([
-        ("hr_specialist", "HR Specialist"),
-        ("hiring_manager", "Hiring Manager"),
-        ("technical_expert", "Technical Expert"),
-    ]):
+
+    # Only display rounds that were actually in this session
+    state = st.session_state.interview_state or {}
+    mode  = state.get("mode", "full")
+    mode_agents = {
+        "full": [("hr_specialist", "HR Specialist"),
+                 ("hiring_manager", "Hiring Manager"),
+                 ("technical_expert", "Technical Expert")],
+        "hr":   [("hr_specialist", "HR Specialist")],
+        "hm":   [("hiring_manager", "Hiring Manager")],
+        "tech": [("technical_expert", "Technical Expert")],
+    }
+    agents_to_show = mode_agents.get(mode, mode_agents["full"])
+    # Also include any agent that has breakdown data (safety net)
+    shown_keys = {a[0] for a in agents_to_show}
+    for k in breakdown:
+        if k not in shown_keys:
+            agents_to_show.append((k, AGENT_CONFIG.get(k, {}).get("label", k)))
+
+    cols = st.columns(max(len(agents_to_show), 1))
+    for idx, (agent_key, label) in enumerate(agents_to_show):
         with cols[idx]:
             data = breakdown.get(agent_key, {})
-            cfg = AGENT_CONFIG[agent_key]
+            cfg = AGENT_CONFIG.get(agent_key, {"emoji": "🤖", "css_class": "", "color": "#aaa"})
             st.markdown(
                 f"<span class='{cfg['css_class']}'>{cfg['emoji']} {label}</span>",
                 unsafe_allow_html=True

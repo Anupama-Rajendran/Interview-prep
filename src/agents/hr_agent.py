@@ -20,7 +20,7 @@ import structlog
 
 from src.agents.base_agent import BaseAgent, AgentError
 from src.memory.state import (
-    AgentName, HandoffMessage, InterviewState, RoundScore
+    AgentName, HandoffMessage, InterviewState, RoundScore, SessionStatus
 )
 from src.memory.chat_history import (
     append_message,
@@ -133,20 +133,32 @@ Return ONLY the question text, nothing else."""
     def evaluate_answer(
         self, state: InterviewState, question: str, answer: str
     ) -> dict[str, Any]:
-        """Score the answer and extract key information to store in memory."""
-        eval_prompt = f"""Evaluate this candidate answer and extract key information.
+        """Score the answer against the HR screening rubric and extract key information."""
+        eval_prompt = f"""Evaluate this HR screening answer using the rubric below.
 
 Question: {question}
 Answer: {answer}
 
+HR SCREENING RUBRIC (score 1-10):
+- 9-10 (Superior): Highly enthusiastic, clearly researched the company, aligns with stated values,
+  has clear career goals, articulate and professional, salary/availability realistic and stated confidently.
+- 6-8 (Satisfactory): Meets basic requirements, professional demeanour, understands the role,
+  can express motivation even if surface-level.
+- 3-5 (Needs improvement): Vague answers, limited company knowledge, unclear goals.
+- 1-2 (Unsatisfactory): Unprepared, unprofessional, salary expectation far out of range,
+  cannot explain why they applied, evasive.
+
+Focus areas: communication clarity, enthusiasm, cultural alignment, professionalism,
+logistics fit (availability, remote preference, notice period).
+
 Return a JSON object with these fields:
 {{
-  "clarity_score": <1-10>,
-  "relevance_score": <1-10>,
-  "confidence_score": <1-10>,
+  "clarity_score": <1-10 per rubric>,
+  "relevance_score": <1-10, how well the answer addressed the question>,
+  "confidence_score": <1-10, delivery confidence and professionalism>,
   "topics_covered": ["<topic1>", "<topic2>"],
   "preferences_extracted": {{"salary": "<if mentioned>", "notice_period": "<if mentioned>", "remote": "<if mentioned>"}},
-  "flags": ["strong_communicator"|"unclear"|"nervous"|"confident"],
+  "flags": ["strong_communicator"|"unclear"|"nervous"|"confident"|"enthusiastic"|"underprepared"],
   "follow_up_needed": true|false
 }}
 
@@ -203,103 +215,130 @@ Return ONLY valid JSON, no explanation."""
             candidate_preferences=memory.candidate_preferences,
         )
 
-    def _run_round(self, state: InterviewState) -> dict:
-        """
-        Full HR interview round.
+    # ── Ask/Wait split — fixes LangGraph re-run architectural issue ───────────
+    #
+    # LangGraph re-runs the ENTIRE node from scratch on Command(resume=value).
+    # A single-node loop would regenerate questions on every resume.
+    # Solution: split into two nodes:
+    #   node_hr_ask  → generates ONE question, commits to checkpoint, returns
+    #   node_hr_wait → interrupt() pauses graph; on resume, evaluates answer
+    # The question is in committed state before the interrupt, so re-runs are
+    # safe — the question is already in history when node_hr_wait re-executes.
 
-        Flow:
-        1. Ask `questions_per_round` questions
-        2. After each question, interrupt() pauses the graph until the user answers
-        3. After each answer: update memory, update scores
-        4. After final question: build handoff message
-        5. Return updated state slice
+    def run_ask(self, state: InterviewState) -> dict:
         """
-        from langgraph.types import interrupt
-
-        history = list(state["conversation_history"])
+        Generate the next HR question and commit it to the graph checkpoint.
+        Called by node_hr_ask. No interrupt() here.
+        """
         memory = self.get_memory(state)
-        scores = state.get("scores", {})
-        round_scores = RoundScore(agent=self.agent_name)
+        # Use len(questions_asked) as the authoritative 0-based question index
+        q_idx = len(memory.questions_asked)
 
-        n_questions = state["questions_per_round"]
-
-        for q_idx in range(n_questions):
-            # ── Generate question ──────────────────────────────────────────
-            partial_state = {**state, "current_question_index": q_idx, "conversation_history": history}
-            question, memory = self.safe_generate_question(partial_state)
-
-            if question == "[ROUND_COMPLETE]":
-                break
-
-            # ── Append question to history ─────────────────────────────────
-            history = append_message(
-                history,
-                role="agent",
-                content=question,
-                agent=self.agent_name,
-                question_index=q_idx,
-            )
-
-            # ── Pause graph and wait for user answer ───────────────────────
-            # Pass history + agent info inside the interrupt value so the
-            # orchestrator can surface them to the UI before the node returns.
-            answer = interrupt({
-                "question": question,
-                "history": history,
-                "agent": self.agent_name,
-                "question_index": q_idx,
-            })
-
-            # ── Append user answer to history ──────────────────────────────
-            history = append_message(history, role="user", content=answer)
-
-            # ── Evaluate answer ────────────────────────────────────────────
-            eval_result = self.evaluate_answer({**state, "conversation_history": history}, question, answer)
-
-            # Update memory with extracted information
-            memory.topics_covered.extend(eval_result.get("topics_covered", []))
-            prefs = eval_result.get("preferences_extracted", {})
-            for k, v in prefs.items():
-                if v:
-                    memory.candidate_preferences[k] = v
-            for flag in eval_result.get("flags", []):
-                if "strong" in flag:
-                    memory.strong_areas_flagged.append(flag)
-                elif flag in ("unclear", "nervous"):
-                    memory.weak_areas_flagged.append(flag)
-
-            # Accumulate scores
-            round_scores.clarity += eval_result.get("clarity_score", 5)
-            round_scores.relevance += eval_result.get("relevance_score", 5)
-            round_scores.confidence += eval_result.get("confidence_score", 5)
-
-        # Average the scores
-        if n_questions > 0:
-            round_scores.clarity = round(round_scores.clarity / n_questions, 1)
-            round_scores.relevance = round(round_scores.relevance / n_questions, 1)
-            round_scores.confidence = round(round_scores.confidence / n_questions, 1)
-
-        # Build handoff
-        handoff = self._build_handoff({**state, "conversation_history": history})
-        handoffs = list(state.get("handoffs", []))
-        handoffs.append(vars(handoff))
-
-        # Update scores dict
-        updated_scores = dict(scores)
-        updated_scores[self.agent_name] = {
-            "clarity": round_scores.clarity,
-            "relevance": round_scores.relevance,
-            "confidence": round_scores.confidence,
-            "overall": round_scores.overall,
+        partial_state = {
+            **state,
+            **self.save_memory(state, memory),
+            "current_question_index": q_idx,
         }
+        question, memory = self.safe_generate_question(partial_state)
+
+        history = append_message(
+            state["conversation_history"],
+            role="agent",
+            content=question,
+            agent=self.agent_name,
+            question_index=q_idx,
+        )
 
         result = {
             "conversation_history": history,
-            "handoffs": handoffs,
-            "scores": updated_scores,
-            "current_agent": AgentName.MANAGER.value,
-            "current_question_index": 0,
-            "status": "hm_round",
+            "current_question_index": q_idx,
+            "current_agent": self.agent_name,
+            "status": SessionStatus.HR_ROUND.value,
         }
         result.update(self.save_memory(state, memory))
+        return result
+
+    def run_wait(self, state: InterviewState) -> dict:
+        """
+        Pause the graph with interrupt(), collect user answer, evaluate it.
+        Called by node_hr_wait. On LangGraph resume, interrupt() returns the
+        answer immediately (no re-pause) and execution continues normally.
+        """
+        from langgraph.types import interrupt
+
+        memory = self.get_memory(state)
+        q_idx = state["current_question_index"]
+
+        # Read the question that was committed to history by run_ask
+        history = list(state["conversation_history"])
+        agent_msgs = [
+            m for m in history
+            if m.get("role") == "agent" and m.get("agent") == self.agent_name
+        ]
+        question = agent_msgs[-1]["content"] if agent_msgs else ""
+
+        # Pause here — the graph checkpointed the question above; safe to resume
+        answer = interrupt({"agent": self.agent_name, "question_index": q_idx})
+
+        # Append user answer
+        history = append_message(history, role="user", content=answer)
+
+        # Evaluate
+        eval_result = self.evaluate_answer(
+            {**state, "conversation_history": history}, question, answer
+        )
+
+        # Update memory
+        memory.topics_covered.extend(eval_result.get("topics_covered", []))
+        prefs = eval_result.get("preferences_extracted", {})
+        for k, v in prefs.items():
+            if v:
+                memory.candidate_preferences[k] = v
+        for flag in eval_result.get("flags", []):
+            if "strong" in flag:
+                memory.strong_areas_flagged.append(flag)
+            elif flag in ("unclear", "nervous"):
+                memory.weak_areas_flagged.append(flag)
+
+        # Accumulate scores across calls (persisted in memory so each resume
+        # node sees the running total from all previous answered questions)
+        acc = dict(memory.score_accumulator)
+        acc["clarity"]    = acc.get("clarity", 0.0)    + eval_result.get("clarity_score", 5)
+        acc["relevance"]  = acc.get("relevance", 0.0)  + eval_result.get("relevance_score", 5)
+        acc["confidence"] = acc.get("confidence", 0.0) + eval_result.get("confidence_score", 5)
+        acc["count"]      = acc.get("count", 0) + 1
+        memory.score_accumulator = acc
+
+        result = {"conversation_history": history}
+        result.update(self.save_memory(state, memory))
+
+        # Route signal: if we've answered as many questions as asked, round is done
+        n_questions = state["questions_per_round"]
+        if len(memory.questions_asked) >= n_questions:
+            n = acc["count"] or 1
+            final_scores = {
+                "clarity":    round(acc["clarity"]    / n, 1),
+                "relevance":  round(acc["relevance"]  / n, 1),
+                "confidence": round(acc["confidence"] / n, 1),
+            }
+            final_scores["overall"] = round(
+                (final_scores["clarity"] + final_scores["relevance"] + final_scores["confidence"]) / 3, 1
+            )
+
+            updated_scores = dict(state.get("scores", {}))
+            updated_scores[self.agent_name] = final_scores
+
+            handoff = self._build_handoff(
+                {**state, "conversation_history": history, "scores": updated_scores}
+            )
+            handoffs = list(state.get("handoffs", [])) + [vars(handoff)]
+
+            result.update({
+                "handoffs": handoffs,
+                "scores": updated_scores,
+                "current_agent": AgentName.MANAGER.value,
+                "current_question_index": 0,
+                "status": SessionStatus.HM_ROUND.value,
+            })
+
         return result

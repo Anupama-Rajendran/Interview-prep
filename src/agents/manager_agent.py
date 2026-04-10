@@ -19,7 +19,7 @@ from typing import Any
 import structlog
 
 from src.agents.base_agent import BaseAgent
-from src.memory.state import AgentName, HandoffMessage, InterviewState, RoundScore
+from src.memory.state import AgentName, HandoffMessage, InterviewState, RoundScore, SessionStatus
 from src.memory.chat_history import (
     append_message,
     build_context_for_agent,
@@ -130,21 +130,33 @@ Return ONLY the question text."""
         )
 
     def evaluate_answer(self, state: InterviewState, question: str, answer: str) -> dict[str, Any]:
-        eval_prompt = f"""Evaluate this behavioral interview answer.
+        eval_prompt = f"""Evaluate this behavioral interview answer using the rubric below.
 
 Question: {question}
 Answer: {answer}
 
-Score using the STAR framework and return JSON:
+BEHAVIORAL ROUND RUBRIC — STAR Method (score 1-10):
+- 9-10 (Superior): Concrete, specific STAR example (clear Situation, Task, Action, Result).
+  Demonstrates empathy, resilience, and proactiveness. Result is measurable or clearly stated.
+- 6-8 (Satisfactory): Understands the question, provides a relevant example with most STAR elements.
+  Shows basic problem-solving and teamwork awareness.
+- 3-5 (Needs improvement): Answer is vague, misses STAR structure, or the example is only partially relevant.
+- 1-2 (Unsatisfactory): Cannot provide a real example, blames others, shows no self-awareness,
+  fails to demonstrate empathy or teamwork.
+
+Focus areas: STAR completeness, stress management, collaboration, conflict resolution,
+ownership of outcomes, empathy, resilience.
+
+Return JSON:
 {{
-  "clarity_score": <1-10>,
-  "relevance_score": <1-10>,
-  "confidence_score": <1-10>,
-  "star_completeness": <1-10>,
+  "clarity_score": <1-10 per rubric>,
+  "relevance_score": <1-10, relevance to question and role>,
+  "confidence_score": <1-10, delivery and ownership>,
+  "star_completeness": <1-10, how fully STAR structure was used>,
   "topics_covered": ["<behavioral topic>"],
   "leadership_signals": ["<positive or negative signal>"],
-  "flags": ["strong_leader"|"vague_answer"|"no_ownership"|"good_results"],
-  "improvement_tip": "<one actionable tip>"
+  "flags": ["strong_leader"|"vague_answer"|"no_ownership"|"good_results"|"shows_empathy"|"blames_others"],
+  "improvement_tip": "<one actionable tip for better STAR answers>"
 }}
 
 Return ONLY valid JSON."""
@@ -179,71 +191,100 @@ Return ONLY valid JSON."""
             candidate_preferences=memory.candidate_preferences,
         )
 
-    def _run_round(self, state: InterviewState) -> dict:
-        from langgraph.types import interrupt
-
-        history = list(state["conversation_history"])
+    def run_ask(self, state: InterviewState) -> dict:
+        """Generate the next HM question and commit it to the graph checkpoint."""
         memory = self.get_memory(state)
-        scores = state.get("scores", {})
-        round_scores = RoundScore(agent=self.agent_name)
-        n_questions = state["questions_per_round"]
+        q_idx = len(memory.questions_asked)
 
-        for q_idx in range(n_questions):
-            partial_state = {**state, "current_question_index": q_idx, "conversation_history": history}
-            question, memory = self.safe_generate_question(partial_state)
-
-            if question == "[ROUND_COMPLETE]":
-                break
-
-            history = append_message(history, role="agent", content=question,
-                                     agent=self.agent_name, question_index=q_idx)
-
-            answer = interrupt({
-                "question": question,
-                "history": history,
-                "agent": self.agent_name,
-                "question_index": q_idx,
-            })
-
-            history = append_message(history, role="user", content=answer)
-
-            eval_result = self.evaluate_answer({**state, "conversation_history": history}, question, answer)
-
-            memory.topics_covered.extend(eval_result.get("topics_covered", []))
-            for flag in eval_result.get("flags", []):
-                if "strong" in flag or "good" in flag:
-                    memory.strong_areas_flagged.append(flag)
-                elif "vague" in flag or "no_" in flag:
-                    memory.weak_areas_flagged.append(flag)
-
-            round_scores.clarity += eval_result.get("clarity_score", 5)
-            round_scores.relevance += eval_result.get("relevance_score", 5)
-            round_scores.confidence += eval_result.get("confidence_score", 5)
-
-        if n_questions > 0:
-            round_scores.clarity = round(round_scores.clarity / n_questions, 1)
-            round_scores.relevance = round(round_scores.relevance / n_questions, 1)
-            round_scores.confidence = round(round_scores.confidence / n_questions, 1)
-
-        handoff = self._build_handoff({**state, "conversation_history": history})
-        handoffs = list(state.get("handoffs", []))
-        handoffs.append(vars(handoff))
-
-        updated_scores = dict(scores)
-        updated_scores[self.agent_name] = {
-            "clarity": round_scores.clarity,
-            "relevance": round_scores.relevance,
-            "confidence": round_scores.confidence,
-            "overall": round_scores.overall,
+        partial_state = {
+            **state,
+            **self.save_memory(state, memory),
+            "current_question_index": q_idx,
         }
+        question, memory = self.safe_generate_question(partial_state)
+
+        history = append_message(
+            state["conversation_history"],
+            role="agent",
+            content=question,
+            agent=self.agent_name,
+            question_index=q_idx,
+        )
 
         result = {
             "conversation_history": history,
-            "handoffs": handoffs,
-            "scores": updated_scores,
-            "current_agent": AgentName.TECH.value,
-            "current_question_index": 0,
-            "status": "tech_round",
+            "current_question_index": q_idx,
+            "current_agent": self.agent_name,
+            "status": SessionStatus.HM_ROUND.value,
         }
         result.update(self.save_memory(state, memory))
+        return result
+
+    def run_wait(self, state: InterviewState) -> dict:
+        """Pause for answer, evaluate, update memory/scores."""
+        from langgraph.types import interrupt
+
+        memory = self.get_memory(state)
+        q_idx = state["current_question_index"]
+
+        history = list(state["conversation_history"])
+        agent_msgs = [
+            m for m in history
+            if m.get("role") == "agent" and m.get("agent") == self.agent_name
+        ]
+        question = agent_msgs[-1]["content"] if agent_msgs else ""
+
+        answer = interrupt({"agent": self.agent_name, "question_index": q_idx})
+
+        history = append_message(history, role="user", content=answer)
+
+        eval_result = self.evaluate_answer(
+            {**state, "conversation_history": history}, question, answer
+        )
+
+        memory.topics_covered.extend(eval_result.get("topics_covered", []))
+        for flag in eval_result.get("flags", []):
+            if "strong" in flag or "good" in flag:
+                memory.strong_areas_flagged.append(flag)
+            elif "vague" in flag or "no_" in flag:
+                memory.weak_areas_flagged.append(flag)
+
+        acc = dict(memory.score_accumulator)
+        acc["clarity"]    = acc.get("clarity", 0.0)    + eval_result.get("clarity_score", 5)
+        acc["relevance"]  = acc.get("relevance", 0.0)  + eval_result.get("relevance_score", 5)
+        acc["confidence"] = acc.get("confidence", 0.0) + eval_result.get("confidence_score", 5)
+        acc["count"]      = acc.get("count", 0) + 1
+        memory.score_accumulator = acc
+
+        result = {"conversation_history": history}
+        result.update(self.save_memory(state, memory))
+
+        n_questions = state["questions_per_round"]
+        if len(memory.questions_asked) >= n_questions:
+            n = acc["count"] or 1
+            final_scores = {
+                "clarity":    round(acc["clarity"]    / n, 1),
+                "relevance":  round(acc["relevance"]  / n, 1),
+                "confidence": round(acc["confidence"] / n, 1),
+            }
+            final_scores["overall"] = round(
+                (final_scores["clarity"] + final_scores["relevance"] + final_scores["confidence"]) / 3, 1
+            )
+
+            updated_scores = dict(state.get("scores", {}))
+            updated_scores[self.agent_name] = final_scores
+
+            handoff = self._build_handoff(
+                {**state, "conversation_history": history, "scores": updated_scores}
+            )
+            handoffs = list(state.get("handoffs", [])) + [vars(handoff)]
+
+            result.update({
+                "handoffs": handoffs,
+                "scores": updated_scores,
+                "current_agent": AgentName.TECH.value,
+                "current_question_index": 0,
+                "status": SessionStatus.TECH_ROUND.value,
+            })
+
         return result
