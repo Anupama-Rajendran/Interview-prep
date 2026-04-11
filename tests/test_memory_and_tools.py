@@ -163,8 +163,9 @@ from src.memory.state import AgentName, SessionStatus
 
 class TestFailureRecovery:
     def test_failed_agents_list_populated_on_failure(self):
-        """When an agent's run() fails, it appends to failed_agents."""
+        """When an ask node fails, the graph node catches it and populates failed_agents."""
         from src.agents.hr_agent import HRAgent
+        from src.orchestration.graph import node_hr_ask
         agent = HRAgent()
         state = {
             "session_id": "test",
@@ -173,17 +174,28 @@ class TestFailureRecovery:
             "conversation_history": [],
             "current_question_index": 0,
             "agent_memories": {AgentName.HR.value: {}},
+            "jd_data": {"job_title": "Engineer", "required_skills": []},
+            "resume_data": {"skills": [], "experience_years": 0},
+            "questions_per_round": 2,
+            "experience_level": "mid",
+            "scores": {},
+            "handoffs": [],
+            "status": "hr_round",
+            "mode": "full",
         }
-        with patch.object(agent, "_run_round", side_effect=Exception("Simulated failure")):
-            result = agent.run(state)
+        with patch.object(agent, "run_ask", side_effect=Exception("Simulated failure")):
+            # node_hr_ask uses the module-level _hr_agent, so patch that directly
+            import src.orchestration.graph as graph_module
+            with patch.object(graph_module._hr_agent, "run_ask", side_effect=Exception("Simulated failure")):
+                result = node_hr_ask(state)
 
         assert AgentName.HR.value in result["failed_agents"]
         assert len(result["error_log"]) == 1
 
     def test_system_message_added_on_agent_failure(self):
-        """A user-visible system message is added when an agent fails."""
-        from src.agents.hr_agent import HRAgent
-        agent = HRAgent()
+        """A user-visible system message is added when an ask node fails."""
+        from src.orchestration.graph import node_hr_ask
+        import src.orchestration.graph as graph_module
         state = {
             "session_id": "test",
             "failed_agents": [],
@@ -191,11 +203,18 @@ class TestFailureRecovery:
             "conversation_history": [],
             "current_question_index": 0,
             "agent_memories": {AgentName.HR.value: {}},
+            "jd_data": {"job_title": "Engineer", "required_skills": []},
+            "resume_data": {"skills": [], "experience_years": 0},
+            "questions_per_round": 2,
+            "experience_level": "mid",
+            "scores": {},
+            "handoffs": [],
+            "status": "hr_round",
+            "mode": "full",
         }
-        with patch.object(agent, "_run_round", side_effect=Exception("boom")):
-            result = agent.run(state)
+        with patch.object(graph_module._hr_agent, "run_ask", side_effect=Exception("boom")):
+            result = node_hr_ask(state)
 
-        # A system message should have been added
         system_msgs = [m for m in result["conversation_history"] if m["role"] == "system"]
         assert len(system_msgs) > 0
         assert "skipped" in system_msgs[0]["content"].lower() or "issue" in system_msgs[0]["content"].lower()

@@ -120,9 +120,10 @@ class TestHRAgent:
         assert result["failed_agents"].count(AgentName.HR.value) == 1
 
     @patch.object(HRAgent, "_call_llm", side_effect=Exception("API down"))
-    def test_run_returns_graceful_state_on_exception(self, mock_llm, base_state):
-        """run() never raises — returns failure state instead."""
-        result = self.agent.run(base_state)
+    def test_run_ask_returns_graceful_state_on_exception(self, mock_llm, base_state):
+        """run_ask() never raises — graph node wraps it and returns failure state."""
+        from src.orchestration.graph import node_hr_ask
+        result = node_hr_ask(base_state)
         assert "failed_agents" in result
 
 
@@ -148,11 +149,11 @@ class TestHiringManagerAgent:
             "timestamp": datetime.utcnow().isoformat(),
         }
         state_with_handoff = {**base_state, "handoffs": [handoff]}
-        retrieved = self.agent._get_hm_handoff(state_with_handoff)
+        retrieved = self.agent._get_hr_handoff(state_with_handoff)
         assert retrieved["summary"] == "Candidate has 3 months notice."
 
     def test_no_handoff_returns_empty_dict(self, base_state):
-        result = self.agent._get_hm_handoff(base_state)
+        result = self.agent._get_hr_handoff(base_state)
         assert result == {}
 
     def test_system_prompt_includes_handoff(self, base_state):
