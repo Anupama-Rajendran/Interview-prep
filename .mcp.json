@@ -3,7 +3,13 @@
     "interview-db": {
       "command": "npx",
       "args": ["-y", "@modelcontextprotocol/server-sqlite", "./checkpoints.db"],
-      "description": "Query InterviewAI session checkpoints. Tables: checkpoints, writes, blobs."
+      "description": "Query InterviewAI session checkpoints. Tables: checkpoints, writes."
+    },
+    "interview-ai": {
+      "command": "python",
+      "args": ["-m", "src.mcp_server"],
+      "cwd": "${workspaceFolder}",
+      "description": "Run mock interviews directly in Claude Code chat. Tools: create_session, submit_answer, get_feedback, get_status, list_sessions."
     }
   }
 }

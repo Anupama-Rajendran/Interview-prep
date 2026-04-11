@@ -1,5 +1,6 @@
 # ── Core LLM & Orchestration ──────────────────────────────────────────────────
 anthropic>=0.40.0                  # Claude API client
+mcp>=1.0.0                         # MCP Python SDK (InterviewAI MCP server)
 langgraph>=0.2.0                   # Multi-agent graph orchestration
 langchain-anthropic>=0.2.0         # LangChain Anthropic integration
 langchain-core>=0.3.0              # LangChain core abstractions
