@@ -79,6 +79,7 @@ def create_session(
     questions_per_round: int = 3,
     resume_path: str = "",
     jd_path: str = "",
+    company_name: str = "",
 ) -> tuple[str, InterviewState]:
     """
     Create a new interview session and run until the first question is ready.
@@ -101,7 +102,7 @@ def create_session(
         "jd_path": jd_path,
         "job_title": job_title,
         "resume_data": {"skills": skills, "experience_years": 0, "raw_text": "", "previous_roles": []},
-        "jd_data": {"job_title": job_title, "required_skills": skills, "responsibilities": [], "raw_text": ""},
+        "jd_data": {"job_title": job_title, "company_name": company_name, "required_skills": skills, "responsibilities": [], "raw_text": ""},
         "experience_level": experience_level,
         "questions_per_round": questions_per_round,
 

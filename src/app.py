@@ -377,7 +377,10 @@ def render_setup():
     col1, col2 = st.columns(2)
 
     with col1:
-        job_title = st.text_input("Job title *", placeholder="e.g. Senior Frontend Engineer")
+        job_title    = st.text_input("Job title *", placeholder="e.g. Senior Data Analyst")
+        company_name = st.text_input("Company name (optional)",
+                                     placeholder="e.g. Stripe, Google, Startup XYZ",
+                                     help="Used to research company culture and tech stack so agents ask relevant questions.")
         exp_level = st.selectbox("Your experience level", ["junior", "mid", "senior"],
                                   format_func=lambda x: {"junior": "Junior (0–2 yrs)",
                                                           "mid": "Mid-level (2–5 yrs)",
@@ -430,6 +433,7 @@ def render_setup():
             try:
                 session_id, state = create_session(
                     job_title=job_title,
+                    company_name=company_name.strip(),
                     experience_level=exp_level,
                     skills=skills,
                     mode=mode,
