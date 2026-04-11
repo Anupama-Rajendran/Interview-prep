@@ -1,195 +1,158 @@
 # InterviewAI — Multi-Agent Interview Preparation System
 
-> A production-grade, fault-tolerant multi-agent system built with **LangGraph** for orchestration,
-> featuring automatic failure recovery, structured inter-agent communication, and persistent memory.
+> A multi-agent mock interview system built with **LangGraph** and **Claude (Anthropic)**.
+> Four specialised AI agents take you through a full interview panel, evaluate your answers
+> against industry rubrics, and deliver a personalised coaching report.
 
 ---
 
 ## Table of Contents
 
-1. [System Overview](#system-overview)
+1. [What It Does](#what-it-does)
 2. [Architecture](#architecture)
-3. [Failure Resilience Design](#failure-resilience-design)
-4. [Agent Responsibilities](#agent-responsibilities)
-5. [Memory Management](#memory-management)
-6. [Inter-Agent Communication Protocol](#inter-agent-communication-protocol)
-7. [Project Structure](#project-structure)
-8. [Quick Start](#quick-start)
-9. [Configuration](#configuration)
-10. [Running Tests](#running-tests)
-11. [API Reference](#api-reference)
+3. [Agents](#agents)
+4. [Features](#features)
+5. [Project Structure](#project-structure)
+6. [Quick Start](#quick-start)
+7. [Configuration](#configuration)
+8. [Interview Modes](#interview-modes)
+9. [Scoring Rubrics](#scoring-rubrics)
+10. [MCP Server](#mcp-server)
+11. [Voice Mode](#voice-mode)
+12. [Web Search Enrichment](#web-search-enrichment)
+13. [Session Recovery](#session-recovery)
+14. [Running Tests](#running-tests)
+15. [Tech Stack](#tech-stack)
 
 ---
 
-## System Overview
+## What It Does
 
-InterviewAI simulates a real job interview panel using four specialized AI agents:
+InterviewAI runs a realistic mock job interview with four AI agents:
 
 | Agent | Role | Focus |
 |---|---|---|
-| **HR Specialist** | Screening & Culture | Logistics, culture fit, background |
-| **Hiring Manager** | Behavioral & Vision | Leadership, goals, team alignment |
-| **Technical Expert** | Hard Skills | Stack depth, system design, coding |
-| **Feedback Coach** | Debrief & Coaching | Scores, gaps, improvement plan |
+| **HR Specialist** | First round screening | Availability, culture fit, motivation, logistics |
+| **Hiring Manager** | Behavioral round | STAR stories, leadership, conflict resolution |
+| **Technical Expert** | Technical round | Stack depth, system design, problem solving |
+| **Feedback Coach** | Debrief and coaching | Scores, gaps, model answers, next steps |
 
-The system is designed around **three core principles**:
-- **Reliability**: Every agent failure is caught, logged, and recovered from automatically
-- **Memory**: Agents share a structured context so no question is repeated and each agent builds on prior responses
-- **Security**: API keys in `.env`, inputs sanitized, session data isolated per user
+You can run a **full panel** (all three rounds) or any single round in isolation.
+After the interview the Feedback Coach delivers a detailed report with weighted scores,
+specific observations from your answers, and actionable improvement tips.
 
 ---
 
 ## Architecture
 
-```
-User Input
-    │
-    ▼
-┌─────────────────────────────────────────────────┐
-│              LangGraph Orchestrator              │
-│  ┌──────────┐  ┌──────────┐  ┌──────────┐       │
-│  │  HR Node │→ │  HM Node │→ │Tech Node │       │
-│  └──────────┘  └──────────┘  └──────────┘       │
-│       │              │             │             │
-│       └──────────────┴─────────────┘             │
-│                      │                           │
-│              ┌───────────────┐                   │
-│              │ Feedback Node │                   │
-│              └───────────────┘                   │
-│                                                  │
-│  ┌──────────────────────────────────────────┐   │
-│  │           Shared State (Redis)           │   │
-│  │  conversation_history | agent_scores     │   │
-│  │  resume_data | jd_data | session_meta    │   │
-│  └──────────────────────────────────────────┘   │
-└─────────────────────────────────────────────────┘
-```
+### Ask / Wait Node Design
 
-### LangGraph State Machine
+Each interview agent is split into **two LangGraph nodes** to prevent question regeneration on resume:
 
 ```
-[START] → parse_documents
-              │
-              ▼
-         [hr_interview] ←── retry on failure (max 3)
-              │
-              ▼
-         [hm_interview] ←── retry on failure (max 3)
-              │
-              ▼
-        [tech_interview] ←── retry on failure (max 3)
-              │
-              ▼
-       [generate_feedback]
-              │
-              ▼
-           [END]
+parse_documents
+      |
+      v
+  hr_ask --> hr_wait --|
+    ^                  |  (loop until n questions answered)
+    |------------------|
+      | (round complete)
+      v
+  hm_ask --> hm_wait --|
+    ^                  |
+    |------------------|
+      |
+      v
+ tech_ask --> tech_wait --|
+    ^                     |
+    |---------------------|
+      |
+      v
+  feedback --> END
 ```
 
-Each node can transition to `[error_recovery]` on failure, which checkpoints
-state and resumes from the last successful step.
+**Why two nodes per agent?**
+LangGraph re-runs the entire node from scratch when a user submits an answer
+(`Command(resume=value)`). With a single-node loop, this regenerates the same
+question on every resume. Splitting into `ask` (generates and commits the question
+to the checkpoint) and `wait` (calls `interrupt()`, collects the answer) means the
+question is already saved before the interrupt — no regeneration on resume.
+
+### State Flow
+
+```
+User Input (Streamlit UI or MCP tools)
+        |
+        v
+  orchestrator.py          <- public API used by both app.py and mcp_server.py
+        |
+        v
+  LangGraph Graph          <- ask/wait node pairs per agent
+        |
+        v
+  SQLite Checkpoint        <- full state saved after every node
+        |
+        v
+  Claude API (Anthropic)   <- question generation + answer evaluation
+```
+
+### Failure Resilience
+
+| Layer | Mechanism |
+|---|---|
+| **Agent retry** | Exponential backoff via `tenacity` (3 attempts, 1-10s wait) |
+| **Checkpoint** | SQLite saves full state after every node — resumes from exact failure point |
+| **Graceful degradation** | Failed agent is logged and skipped; interview continues with remaining agents |
 
 ---
 
-## Failure Resilience Design
+## Agents
 
-This is the most critical design decision in the system. We handle failure at **three layers**:
+### HR Specialist
+- Reads resume + JD for role context
+- Uses company research (DuckDuckGo) for culture-specific questions
+- Asks about availability, compensation, work authorization, motivation
+- **Memory rule:** Never re-asks about salary once mentioned
+- **Rubric:** Enthusiasm, company knowledge, communication clarity, professionalism
 
-### Layer 1 — Agent-level retry
-Each agent call is wrapped in an exponential backoff retry decorator:
-```
-Attempt 1 → wait 1s → Attempt 2 → wait 2s → Attempt 3 → CHECKPOINT
-```
-
-### Layer 2 — LangGraph Checkpointing
-LangGraph's built-in `SqliteSaver` (or `RedisSaver` in production) saves the full
-graph state after every successful node. If the process crashes mid-interview,
-the next run loads the checkpoint and resumes from the exact question that failed.
-
-### Layer 3 — Graceful Degradation
-If an agent fails all retries, the orchestrator:
-1. Logs the full error with context
-2. Inserts a human-readable error message into the conversation
-3. Skips to the next agent rather than crashing the whole session
-4. Marks the failed section in the feedback report
-
----
-
-## Agent Responsibilities
-
-### HR Specialist (`hr_agent.py`)
-- Reads resume + JD from parsed context
-- Asks about availability, compensation, work authorization
-- Culture fit and team dynamics questions
-- **Memory rule**: Never re-ask about salary range once mentioned
-
-### Hiring Manager (`manager_agent.py`)
-- Receives HR summary before starting
+### Hiring Manager
+- Receives structured handoff from HR (topics covered, candidate preferences, flags)
 - Behavioral questions using STAR framework
-- Career trajectory and leadership questions
-- **Memory rule**: References specific experiences from HR round
+- Assesses leadership, collaboration, conflict resolution
+- **Memory rule:** Skips logistics already covered by HR
+- **Rubric:** STAR completeness, empathy, resilience, ownership of results
 
-### Technical Expert (`technical_agent.py`)
-- Receives skills list from parsed resume
-- Generates role-specific technical questions dynamically
-- Follows up on weak answers, skips topics already proven strong
-- **Memory rule**: Tracks which topics were assessed and scores per topic
+### Technical Expert
+- Receives handoff from Hiring Manager (weak areas to probe)
+- Questions calibrated to experience level (junior / mid / senior)
+- Uses company tech stack hints from web search to ask relevant questions
+- **Memory rule:** Tracks strong topics to avoid re-testing proven competencies
+- **Rubric:** Technical depth, trade-off reasoning, practical application
 
-### Feedback Coach (`feedback_agent.py`)
-- Reads the full transcript from all three rounds
-- Scores each answer on Clarity (1-10), Relevance (1-10), Confidence (1-10)
-- Identifies top 3 improvement areas
-- Generates model answers for weak responses
-
----
-
-## Memory Management
-
-Shared state is a typed Python dataclass (`InterviewState`) stored in LangGraph's
-state graph. Every agent reads from and writes to this shared object:
-
-```python
-@dataclass
-class InterviewState:
-    session_id: str
-    resume_data: ResumeData
-    jd_data: JobDescriptionData
-    conversation_history: list[Message]   # Full transcript
-    agent_memories: dict[str, AgentMemory]  # Per-agent working memory
-    scores: dict[str, RoundScore]
-    current_agent: str
-    current_question_index: int
-    retry_count: int
-    failed_agents: list[str]
-    status: SessionStatus
-```
-
-`AgentMemory` per agent stores:
-- Topics already covered (to avoid repetition)
-- Candidate's stated preferences (salary, location, etc.)
-- Weak areas flagged for follow-up
-- Last error if any
+### Feedback Coach
+- Reads full transcript from all conducted rounds
+- Computes weighted overall score (Technical 40%, Behavioral 40%, HR 20%)
+- Generates 3 specific strengths and 3 improvement areas from actual answers
+- Provides model answers for weak responses
+- **Mode-aware:** HR-only sessions never receive STAR or technical tips
 
 ---
 
-## Inter-Agent Communication Protocol
+## Features
 
-Agents don't call each other directly. They communicate through **structured handoff messages**
-written into the shared state. Format:
-
-```json
-{
-  "from_agent": "hr_specialist",
-  "to_agent": "hiring_manager",
-  "timestamp": "2026-04-04T10:23:00Z",
-  "summary": "Candidate confirmed 3 months notice period. Open to relocation. Expected salary $120k.",
-  "flags": ["strong_communication", "unclear_on_leadership"],
-  "topics_covered": ["availability", "compensation", "work_style"],
-  "recommended_focus": ["leadership_experience", "team_conflict_resolution"]
-}
-```
-
-This ensures the Hiring Manager never asks "when can you start?" because HR already has it.
+| Feature | Details |
+|---|---|
+| **Multi-agent pipeline** | HR -> Hiring Manager -> Technical -> Feedback |
+| **Interview modes** | Full panel, HR only, Behavioral only, Technical only |
+| **Questions per round** | Configurable 2-5 questions per agent |
+| **Resume and JD upload** | PDF, DOCX, TXT — parsed and used to personalise questions |
+| **Company research** | DuckDuckGo searches for company culture and tech stack (no API key needed) |
+| **Voice mode** | Agents speak questions (OpenAI TTS); answer by mic (Whisper STT) |
+| **Session recovery** | Paste a session ID to resume after page refresh or crash |
+| **MCP server** | Run interviews directly in Claude Code or Claude Desktop — no browser needed |
+| **SQLite MCP** | Query past sessions from Claude Code chat |
+| **Weighted scoring** | Tech 40% + Behavioral 40% + HR 20% for full panel |
+| **Rubric-grounded feedback** | Each round scored against industry rubric |
 
 ---
 
@@ -197,125 +160,329 @@ This ensures the Hiring Manager never asks "when can you start?" because HR alre
 
 ```
 interview-prep/
-├── data/
-│   ├── resumes/          # Uploaded resume files (PDF/TXT)
-│   └── jds/              # Job description files
-├── src/
-│   ├── agents/
-│   │   ├── __init__.py
-│   │   ├── base_agent.py         # Abstract base with retry logic
-│   │   ├── hr_agent.py
-│   │   ├── manager_agent.py
-│   │   ├── technical_agent.py
-│   │   └── feedback_agent.py
-│   ├── tools/
-│   │   ├── __init__.py
-│   │   ├── parser.py             # JD + Resume extraction
-│   │   └── evaluator.py          # Answer scoring logic
-│   ├── memory/
-│   │   ├── __init__.py
-│   │   ├── state.py              # InterviewState dataclass
-│   │   └── chat_history.py       # Transcript management
-│   ├── orchestration/
-│   │   ├── __init__.py
-│   │   ├── graph.py              # LangGraph graph definition
-│   │   └── checkpointer.py       # Failure recovery logic
-│   └── app.py                    # Streamlit frontend
-├── templates/
-│   ├── hr_system_prompt.txt
-│   ├── manager_system_prompt.txt
-│   ├── technical_system_prompt.txt
-│   └── feedback_system_prompt.txt
-├── tests/
-│   ├── __init__.py
-│   ├── test_agents.py
-│   ├── test_orchestrator.py
-│   ├── test_memory.py
-│   └── test_tools.py
-├── docs/
-│   └── architecture.md
-├── .env.example
-├── requirements.txt
-└── README.md
+|-- .env.example                   # Environment variable template
+|-- .mcp.json                      # MCP server config (interview-ai + interview-db)
+|-- requirements.txt
+|-- checkpoints.db                 # SQLite session storage (auto-created on first run)
+|
+|-- data/
+|   |-- resumes/                   # Uploaded resume files (PDF/DOCX/TXT)
+|   `-- jds/                       # Uploaded job description files
+|
+|-- src/
+|   |-- app.py                     # Streamlit frontend (setup -> interview -> feedback)
+|   |-- orchestrator.py            # Public API: create_session, submit_answer, get_feedback
+|   |-- mcp_server.py              # MCP server — exposes 5 interview tools
+|   |
+|   |-- agents/
+|   |   |-- base_agent.py          # Abstract base: LLM calls, retry, memory helpers
+|   |   |-- hr_agent.py            # HR Specialist — run_ask + run_wait nodes
+|   |   |-- manager_agent.py       # Hiring Manager — run_ask + run_wait nodes
+|   |   |-- technical_agent.py     # Technical Expert — run_ask + run_wait nodes
+|   |   `-- feedback_agent.py      # Feedback Coach — generates coaching report
+|   |
+|   |-- memory/
+|   |   |-- state.py               # InterviewState TypedDict + AgentMemory dataclass
+|   |   `-- chat_history.py        # Transcript helpers (append, build context, summarise)
+|   |
+|   |-- orchestration/
+|   |   `-- graph.py               # LangGraph graph: nodes, edges, conditional routing
+|   |
+|   `-- tools/
+|       |-- parser.py              # Resume + JD file parsing (PDF, DOCX, TXT)
+|       |-- evaluator.py           # Score-to-label helpers (A/B/C grade)
+|       |-- voice.py               # OpenAI TTS + Whisper STT for voice mode
+|       `-- web_search.py          # DuckDuckGo company context enrichment
+|
+|-- templates/
+|   |-- hr_system_prompt.txt
+|   |-- manager_system_prompt.txt
+|   |-- technical_system_prompt.txt
+|   `-- feedback_system_prompt.txt
+|
+`-- tests/
+    |-- test_agents.py
+    |-- test_orchestrator.py
+    |-- test_memory.py
+    `-- test_tools.py
 ```
 
 ---
 
 ## Quick Start
 
+### Prerequisites
+
+- Python 3.10+
+- An [Anthropic API key](https://console.anthropic.com/settings/keys) (free to create)
+- Node.js — only needed for the SQLite MCP server (optional)
+
+### Setup
+
 ```bash
-# 1. Clone and enter directory
-git clone <your-repo>
-cd interview-prep
+# 1. Clone
+git clone https://github.com/yourname/interview-ai
+cd interview-ai
 
 # 2. Create virtual environment
 python -m venv venv
-source venv/bin/activate  # Windows: venv\Scripts\activate
+
+# Windows
+venv\Scripts\activate
+
+# macOS / Linux
+source venv/bin/activate
 
 # 3. Install dependencies
 pip install -r requirements.txt
 
-# 4. Set up environment variables
+# 4. Configure environment
 cp .env.example .env
-# Edit .env and add your ANTHROPIC_API_KEY
+# Open .env and add your ANTHROPIC_API_KEY
+```
 
-# 5. Run the app
+### Run
+
+```bash
 streamlit run src/app.py
 ```
+
+Opens at **http://localhost:8501**
+
+### Setup form fields
+
+| Field | Required | Notes |
+|---|---|---|
+| Job title | Yes | e.g. "Senior Data Analyst" |
+| Company name | Optional | Enables company-specific questions via DuckDuckGo |
+| Experience level | Yes | Junior / Mid / Senior |
+| Skills | Yes | Comma-separated: "Python, SQL, dbt" |
+| Interview mode | Yes | Full / HR only / Behavioral only / Technical only |
+| Questions per round | Yes | 2-5 (default 3) |
+| Resume upload | Optional | PDF, DOCX, or TXT |
+| Job description upload | Optional | PDF or TXT |
 
 ---
 
 ## Configuration
 
-All configuration is in `.env`:
+All settings live in `.env` (copy from `.env.example`):
 
-```
-ANTHROPIC_API_KEY=your_key_here
+```env
+# Required
+ANTHROPIC_API_KEY=sk-ant-...
+
+# Voice mode (optional) — needed for mic recording and agent speech
+OPENAI_API_KEY=sk-...
+
+# Model
 MODEL_NAME=claude-sonnet-4-20250514
+MAX_TOKENS=1024
+
+# Resilience
 MAX_RETRIES=3
-RETRY_DELAY_SECONDS=1
+AGENT_TIMEOUT_SECONDS=30
+
+# Storage
 CHECKPOINT_DB_PATH=./checkpoints.db
-LOG_LEVEL=INFO
+
+# Interview defaults
 QUESTIONS_PER_ROUND=3
 ```
+
+Web search (DuckDuckGo) requires **no API key** — it works automatically once
+`ddgs` is installed (included in `requirements.txt`).
+
+---
+
+## Interview Modes
+
+| Mode | Agents | Duration |
+|---|---|---|
+| `full` | HR -> Hiring Manager -> Technical | ~20-30 min |
+| `hr` | HR Specialist only | ~10 min |
+| `hm` | Hiring Manager only | ~10 min |
+| `tech` | Technical Expert only | ~10 min |
+
+---
+
+## Scoring Rubrics
+
+### HR Screening — 20% weight in full panel
+
+| Score | Criteria |
+|---|---|
+| 9-10 Superior | Enthusiastic, researched company, values-aligned, clear goals, professional |
+| 6-8 Satisfactory | Meets basics, professional, understands the role |
+| 3-5 Needs work | Vague, limited prep, unclear motivation |
+| 1-2 Unsatisfactory | Unprepared, unprofessional, unrealistic expectations |
+
+### Behavioral STAR — 40% weight
+
+| Score | Criteria |
+|---|---|
+| 9-10 Superior | Concrete STAR example, measurable result, empathy and resilience demonstrated |
+| 6-8 Satisfactory | Relevant example, most STAR elements present |
+| 3-5 Needs work | Vague, missing STAR structure |
+| 1-2 Unsatisfactory | No real example, blames others, no self-awareness |
+
+### Technical — 40% weight
+
+| Score | Criteria |
+|---|---|
+| 9-10 Superior | Deep understanding, trade-off reasoning, edge-case awareness |
+| 6-8 Satisfactory | Core concepts correct, applies knowledge with minor gaps |
+| 3-5 Needs work | Surface-level, cannot explain "why" |
+| 1-2 Unsatisfactory | Little knowledge of fundamentals |
+
+**Overall score formula (full panel):**
+```
+Overall = (HR x 0.20) + (Behavioral x 0.40) + (Technical x 0.40)
+```
+
+---
+
+## MCP Server
+
+InterviewAI includes two MCP servers configured in `.mcp.json`.
+
+### 1. `interview-ai` — Run interviews in Claude Code / Claude Desktop
+
+No browser needed. Five tools available directly in chat:
+
+| Tool | Description |
+|---|---|
+| `create_session` | Start a new interview — returns the first question |
+| `submit_answer` | Send your answer — returns next question or completion notice |
+| `get_feedback` | Full coaching report for a completed session |
+| `get_status` | Current agent, question, and scores for any session |
+| `list_sessions` | All past sessions with scores and status |
+
+**Example conversation in Claude Code:**
+
+```
+You:    create_session job_title="Data Analyst" company_name="Google"
+        skills="Python, SQL, dbt" mode="hr"
+
+Claude: HR Specialist: Welcome! Google is known for being highly data-driven.
+        Can you walk me through your background and what draws you to this role?
+
+You:    submit_answer session_id="01KNX..." answer="I have 3 years of experience..."
+
+Claude: HR Specialist: Tell me about your availability and notice period.
+```
+
+**For Claude Desktop** — add to `claude_desktop_config.json`:
+```json
+{
+  "mcpServers": {
+    "interview-ai": {
+      "command": "python",
+      "args": ["-m", "src.mcp_server"],
+      "cwd": "/absolute/path/to/interview-ai"
+    }
+  }
+}
+```
+
+### 2. `interview-db` — Query session database
+
+Uses `@modelcontextprotocol/server-sqlite` (requires Node.js).
+Configured automatically via `.mcp.json` when the project is open in Claude Code.
+
+Ask questions like:
+- *"How many sessions are in the database?"*
+- *"What was my last session's status and score?"*
+
+---
+
+## Voice Mode
+
+Enable from the **sidebar toggle** (requires `OPENAI_API_KEY` in `.env`).
+
+| Feature | Technology |
+|---|---|
+| Agent speaks questions | OpenAI TTS |
+| Record your answer | `audio-recorder-streamlit` (in-browser mic) |
+| Transcribe speech to text | OpenAI Whisper |
+
+**Per-agent voices:**
+
+| Agent | Voice |
+|---|---|
+| HR Specialist | Nova |
+| Hiring Manager | Onyx |
+| Technical Expert | Echo |
+| Feedback Coach | Shimmer |
+
+After recording, your transcript appears in an editable text area so you can
+correct any transcription errors before submitting.
+
+---
+
+## Web Search Enrichment
+
+Before the interview starts, the app searches DuckDuckGo for live company context.
+**No API key required.**
+
+**What it searches:**
+- `{company} company culture engineering values {job_title}`
+- `{company} tech stack technology {job_title}`
+
+**How agents use it:**
+- HR Specialist — culture and values context for fit questions
+- Technical Expert — real tech stack hints to prioritise relevant skills
+
+**Requires:** Company name entered in the setup form.
+
+**Verify it ran** — check the terminal output:
+```
+[info] ddg_search_ok        query="Google company culture Data Analyst"   result_count=3
+[info] jd_enriched          company=Google   tech_hints=["BigQuery","Python","Go"]
+```
+
+---
+
+## Session Recovery
+
+Every state change is checkpointed to `checkpoints.db`.
+
+To resume after a page refresh or crash:
+1. Copy the **Session ID** shown at the top of the interview screen
+2. Paste it into the **"Restore a session"** box in the sidebar
+3. Click **Restore**
+
+The interview resumes from the exact question where it stopped.
 
 ---
 
 ## Running Tests
 
 ```bash
-# Run all tests
+# All tests
 pytest tests/ -v
 
-# Run with coverage report
+# With coverage report
 pytest tests/ -v --cov=src --cov-report=term-missing
 
-# Run a specific test file
+# Single module
 pytest tests/test_agents.py -v
 ```
 
 ---
 
-## API Reference
+## Tech Stack
 
-### `POST /session/start`
-Start a new interview session.
-
-**Body:**
-```json
-{
-  "job_title": "Senior Engineer",
-  "experience_level": "senior",
-  "skills": ["Python", "React"],
-  "mode": "full"
-}
-```
-
-### `POST /session/{id}/answer`
-Submit an answer to the current question.
-
-### `GET /session/{id}/state`
-Get the current session state (for resume after failure).
-
-### `GET /session/{id}/feedback`
-Get the full feedback report (available after interview completion).
+| Component | Technology |
+|---|---|
+| LLM | Claude via Anthropic SDK |
+| Orchestration | LangGraph (ask/wait node pairs + SQLite checkpointing) |
+| Frontend | Streamlit |
+| MCP server | `mcp` Python SDK (FastMCP) |
+| Voice STT | OpenAI Whisper |
+| Voice TTS | OpenAI TTS |
+| Web search | DuckDuckGo via `ddgs` — no API key required |
+| Document parsing | PyMuPDF, python-docx, pdfplumber |
+| Retry logic | tenacity |
+| Logging | structlog |
+| Session IDs | python-ulid |
