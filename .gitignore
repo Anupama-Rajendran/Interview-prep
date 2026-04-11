@@ -39,3 +39,6 @@ logs/
 .vscode/
 *.swp
 .DS_Store
+
+# Eval result JSON reports (generated artifacts)
+evals_result/*.json
