@@ -113,12 +113,35 @@ Rules:
         q_index = state["current_question_index"]
         hm_handoff = self._get_hm_handoff(state)
         recommended = hm_handoff.get("recommended_focus", [])
-        required_skills = state["jd_data"].get("required_skills", [])
+
+        jd               = state["jd_data"]
+        required_skills  = jd.get("required_skills", [])
         candidate_skills = state["resume_data"].get("skills", [])
+        company_name     = jd.get("company_name", "").strip()
+        ctx              = jd.get("company_context", {})
+        tech_hints       = ctx.get("tech_stack_hints", []) if ctx else []
 
         # Prioritise: required skills not yet assessed, then recommended from HM
         untested = [s for s in required_skills if s not in memory.topics_covered]
+        # Include company-specific tech stack hints in priority topics
+        company_tech = [t for t in tech_hints if t not in memory.topics_covered][:2]
         priority_topics = untested[:3] or recommended[:3] or candidate_skills[:3]
+        if company_tech:
+            priority_topics = list(dict.fromkeys(company_tech + priority_topics))[:3]
+
+        # Company-specific instruction for Tech round
+        company_instruction = ""
+        if company_name:
+            company_asked = any(
+                company_name.lower() in q.lower()
+                for q in memory.questions_asked
+            )
+            if not company_asked and tech_hints:
+                company_instruction = (
+                    f"\nIMPORTANT: The candidate is interviewing at {company_name}. "
+                    f"Known tech stack at {company_name}: {tech_hints[:5]}. "
+                    f"Prefer asking about technologies {company_name} is known to use."
+                )
 
         generation_prompt = f"""Generate technical interview question #{q_index + 1}.
 
@@ -126,7 +149,7 @@ Priority topics to assess: {priority_topics}
 Topics already covered (SKIP these): {memory.topics_covered}
 Candidate's known skills: {candidate_skills}
 Question #{q_index + 1} of {state['questions_per_round']}
-
+{company_instruction}
 Requirements:
 - Focus on one topic from the priority list
 - Match to {state.get('experience_level', 'mid')} level depth

@@ -116,13 +116,38 @@ Rules:
         memory = self.get_memory(state)
         q_index = state["current_question_index"]
 
-        # Build a prompt asking Claude to generate a question
+        jd           = state["jd_data"]
+        company_name = jd.get("company_name", "").strip()
+        ctx          = jd.get("company_context", {})
+        culture      = ", ".join(ctx.get("culture_hints", [])) if ctx else ""
+
+        # Build company-specific instruction when a company name is provided
+        company_instruction = ""
+        if company_name:
+            company_asked = any(
+                company_name.lower() in q.lower()
+                for q in memory.questions_asked
+            )
+            if not company_asked:
+                culture_hint = f" Culture signals: {culture}." if culture else ""
+                company_instruction = (
+                    f"\n*** COMPANY QUESTION REQUIRED ***\n"
+                    f"This candidate is interviewing at {company_name}.{culture_hint}\n"
+                    f"Your question #{q_index + 1} MUST specifically ask about "
+                    f"{company_name} — for example:\n"
+                    f"- What do you know about {company_name} and why do you want to work here?\n"
+                    f"- What excites you about {company_name}'s mission or products?\n"
+                    f"- How does {company_name}'s work align with your career goals?\n"
+                    f"Do NOT ask about availability, salary, or background for this question.\n"
+                    f"*** END COMPANY QUESTION REQUIRED ***\n"
+                )
+
         generation_prompt = f"""You are the HR Specialist. Generate question #{q_index + 1}.
 
 Topics already covered: {memory.topics_covered or ['none']}
 Questions already asked: {memory.questions_asked or ['none']}
 Candidate preferences recorded: {memory.candidate_preferences or {}}
-
+{company_instruction}
 Generate ONE screening question that:
 - Has NOT been asked before
 - Does NOT repeat any covered topic

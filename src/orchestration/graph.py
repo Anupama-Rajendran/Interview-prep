@@ -99,14 +99,14 @@ def node_parse_documents(state: InterviewState) -> dict:
             jd_data["required_skills"] = fallback_skills
             logger.info("jd_skills_fallback_to_form_input", count=len(fallback_skills))
 
-    # ── Web search enrichment (optional — requires BRAVE_API_KEY) ─────────────
-    # Adds company_context to jd_data so agents can ask company-specific
-    # questions. Silently skipped if the key is absent or the search fails.
+    # ── Web search enrichment (optional — requires ddgs package) ─────────────
+    # Fetches live company context via DuckDuckGo so agents can ask
+    # company-specific questions. Silently skipped if ddgs is not installed.
     if is_search_available():
         logger.info("enriching_jd_with_web_search")
         jd_data = enrich_jd_with_company_context(jd_data)
     else:
-        logger.info("web_search_skipped", reason="BRAVE_API_KEY not set")
+        logger.info("web_search_skipped", reason="ddgs package not installed")
 
     return {
         "resume_data": resume_data,

@@ -105,13 +105,37 @@ Rules:
         recommended_focus = hr_handoff.get("recommended_focus", ["leadership", "teamwork"])
         weak_areas = hr_handoff.get("flags", [])
 
+        jd           = state["jd_data"]
+        company_name = jd.get("company_name", "").strip()
+        ctx          = jd.get("company_context", {})
+        culture      = ", ".join(ctx.get("culture_hints", [])) if ctx else ""
+
+        # Company-specific instruction for HM round
+        company_instruction = ""
+        if company_name:
+            company_asked = any(
+                company_name.lower() in q.lower()
+                for q in memory.questions_asked
+            )
+            if not company_asked:
+                culture_hint = f" Culture signals: {culture}." if culture else ""
+                company_instruction = (
+                    f"\n*** COMPANY QUESTION REQUIRED ***\n"
+                    f"This candidate is interviewing at {company_name}.{culture_hint}\n"
+                    f"Question #{q_index + 1} MUST connect to {company_name} — for example:\n"
+                    f"- Tell me about a time your values aligned with a company's mission "
+                    f"the way {company_name}'s mission resonates with you.\n"
+                    f"- How does your leadership style fit {company_name}'s culture?\n"
+                    f"*** END COMPANY QUESTION REQUIRED ***\n"
+                )
+
         generation_prompt = f"""Generate behavioral question #{q_index + 1} for the Hiring Manager round.
 
 Recommended focus areas from HR: {recommended_focus}
 Weak areas to probe: {[f for f in weak_areas if 'weak' in str(f)]}
 Questions already asked: {memory.questions_asked or ['none']}
 Topics covered: {memory.topics_covered or ['none']}
-
+{company_instruction}
 Requirements:
 - Use STAR framework framing ("Tell me about a time when...")
 - Target one of the recommended focus areas not yet covered
