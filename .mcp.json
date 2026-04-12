@@ -2,13 +2,13 @@
   "mcpServers": {
     "interview-db": {
       "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-sqlite", "./checkpoints.db"],
+      "args": ["-y", "@modelcontextprotocol/server-sqlite", "C:\\Users\\anupa\\Documents\\Project\\interview-prep\\checkpoints.db"],
       "description": "Query InterviewAI session checkpoints. Tables: checkpoints, writes."
     },
     "interview-ai": {
-      "command": "python",
+      "command": "C:\\Users\\anupa\\Documents\\Project\\interview-prep\\venv\\Scripts\\python.exe",
       "args": ["-m", "src.mcp_server"],
-      "cwd": "${workspaceFolder}",
+      "cwd": "C:\\Users\\anupa\\Documents\\Project\\interview-prep",
       "description": "Run mock interviews directly in Claude Code chat. Tools: create_session, submit_answer, get_feedback, get_status, list_sessions."
     }
   }
