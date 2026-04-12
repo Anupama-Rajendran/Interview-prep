@@ -43,21 +43,25 @@ from evals.graders import (
     EvalResult,
     grade_anti_repetition,
     grade_company_context_usage,
+    grade_faithfulness,
     grade_feedback_specificity,
     grade_mode_awareness,
     grade_pipeline_routing,
     grade_rubric_score_ordering,
+    grade_score_calibration,
     grade_weighted_score,
     grade_role_relevance,
 )
 from evals.scenarios import (
     ANTI_REPETITION_SCENARIOS,
     COMPANY_CONTEXT_SCENARIOS,
+    FAITHFULNESS_SCENARIOS,
     FEEDBACK_SPECIFICITY_SCENARIOS,
     MODE_AWARENESS_SCENARIOS,
     PIPELINE_ROUTING_SCENARIOS,
     ROLE_RELEVANCE_SCENARIOS,
     RUBRIC_SCORING_SCENARIOS,
+    SCORE_CALIBRATION_SCENARIOS,
     make_state,
 )
 from src.agents.hr_agent import HRAgent
@@ -400,16 +404,165 @@ def run_pipeline_routing(fast: bool = False) -> list[EvalResult]:
     return results
 
 
+def run_score_calibration(fast: bool = False) -> list[EvalResult]:
+    """
+    Evaluate each answer and verify the score lands in the expected rubric tier.
+
+    Unlike rubric_scoring (relative: strong > weak), this checks absolute placement:
+    a 'superior' answer must actually reach 7.5+, not merely beat a weak one.
+    Skipped entirely in fast mode because it requires a live LLM evaluation call.
+    """
+    results = []
+    for scenario in SCORE_CALIBRATION_SCENARIOS:
+        if fast:
+            results.append(EvalResult(
+                eval_id=scenario["id"], passed=True, score=1.0,
+                description=scenario["description"],
+                details={"skipped": "fast mode — requires LLM evaluation call"},
+            ))
+            continue
+
+        state     = scenario["state"]
+        question  = scenario["question"]
+        answer    = scenario["answer"]
+        agent_key = scenario["agent"]
+
+        if agent_key == "hr":
+            agent = hr_agent
+        elif agent_key == "hm":
+            agent = hm_agent
+        else:
+            agent = tech_agent
+
+        try:
+            eval_result = agent.evaluate_answer(state, question, answer)
+
+            # Grade all three score dimensions against the expected tier
+            dimensions = ["clarity_score", "relevance_score", "confidence_score"]
+            sub_results = []
+            for dim in dimensions:
+                actual = float(eval_result.get(dim, 5.0))
+                r = grade_score_calibration(
+                    eval_id=f"{scenario['id']}_{dim}",
+                    description=f"{scenario['description']} [{dim}]",
+                    actual_score=actual,
+                    expected_tier=scenario["expected_tier"],
+                    answer_label=scenario["expected_tier"],
+                )
+                sub_results.append(r)
+
+            # Overall: pass if at least 2 of 3 dimensions are in range
+            passed_count  = sum(1 for r in sub_results if r.passed)
+            overall_pass  = passed_count >= 2
+            overall_score = sum(r.score for r in sub_results) / len(sub_results)
+
+            result = EvalResult(
+                eval_id=scenario["id"],
+                passed=overall_pass,
+                score=round(overall_score, 3),
+                description=scenario["description"],
+                details={
+                    "expected_tier":  scenario["expected_tier"],
+                    "actual_scores":  {d: eval_result.get(d) for d in dimensions},
+                    "dimensions_passed": f"{passed_count}/3",
+                    "dimensions": [
+                        {"id": r.eval_id, "passed": r.passed, "details": r.details}
+                        for r in sub_results
+                    ],
+                },
+            )
+        except Exception as e:
+            result = EvalResult(
+                eval_id=scenario["id"], passed=False, score=0.0,
+                description=scenario["description"], error=str(e),
+            )
+        results.append(result)
+    return results
+
+
+def run_faithfulness(fast: bool = False) -> list[EvalResult]:
+    """
+    Check feedback claims are grounded in the interview transcript.
+
+    Two complementary scenarios:
+      grounded     — claims echo what the candidate said  → PASS when faithfulness is HIGH
+      hallucinated — claims reference absent topics       → PASS when faithfulness is LOW
+                     (confirms the grader correctly detects hallucination)
+
+    Fast mode uses word-overlap heuristic (no LLM call).
+    Full mode uses Claude-3-Haiku as an LLM judge.
+    """
+    results = []
+    for scenario in FAITHFULNESS_SCENARIOS:
+        try:
+            raw = grade_faithfulness(
+                eval_id=scenario["id"],
+                description=scenario["description"],
+                feedback_report=scenario["feedback_report"],
+                conversation_history=scenario["history"],
+                fast=fast,
+            )
+
+            hallucinated = scenario.get("hallucinated", False)
+
+            if hallucinated:
+                # We WANT a low faithfulness score (grader should detect hallucination).
+                # Eval PASSES when the raw faithfulness score is below 0.4.
+                detected = raw.score < 0.4
+                result = EvalResult(
+                    eval_id=raw.eval_id,
+                    passed=detected,
+                    score=round(1.0 - raw.score, 3),   # invert: high = good detection
+                    description=raw.description,
+                    details={
+                        **raw.details,
+                        "eval_type":        "hallucination_detection",
+                        "raw_faithfulness": raw.score,
+                        "eval_note": (
+                            "PASS = grader correctly flagged low faithfulness "
+                            f"(score {raw.score:.2f} < 0.40 threshold)"
+                        ),
+                    },
+                    error=raw.error,
+                )
+            else:
+                # We WANT a high faithfulness score (claims are grounded).
+                # Eval PASSES when raw faithfulness >= 0.6.
+                result = EvalResult(
+                    eval_id=raw.eval_id,
+                    passed=raw.score >= 0.6,
+                    score=raw.score,
+                    description=raw.description,
+                    details={
+                        **raw.details,
+                        "eval_type": "groundedness_check",
+                        "eval_note": (
+                            f"PASS = faithfulness score {raw.score:.2f} >= 0.60 threshold"
+                        ),
+                    },
+                    error=raw.error,
+                )
+        except Exception as e:
+            result = EvalResult(
+                eval_id=scenario["id"], passed=False, score=0.0,
+                description=scenario["description"], error=str(e),
+            )
+        results.append(result)
+    return results
+
+
 # ── Main runner ────────────────────────────────────────────────────────────────
 
 CATEGORIES = {
-    "role_relevance":   run_role_relevance,
-    "anti_repetition":  run_anti_repetition,
-    "rubric_scoring":   run_rubric_scoring,
-    "mode_awareness":   run_mode_awareness,
-    "feedback_quality": run_feedback_quality,
-    "company_context":  run_company_context,
-    "pipeline_routing": run_pipeline_routing,
+    "role_relevance":    run_role_relevance,
+    "anti_repetition":   run_anti_repetition,
+    "rubric_scoring":    run_rubric_scoring,
+    "mode_awareness":    run_mode_awareness,
+    "feedback_quality":  run_feedback_quality,
+    "company_context":   run_company_context,
+    "pipeline_routing":  run_pipeline_routing,
+    "score_calibration": run_score_calibration,
+    "faithfulness":      run_faithfulness,
 }
 
 

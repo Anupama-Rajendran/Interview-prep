@@ -314,3 +314,225 @@ def grade_company_context_usage(
             "prompt_excerpt":          system_prompt[:300],
         },
     )
+
+
+# ── LLM graders ────────────────────────────────────────────────────────────────
+
+def grade_score_calibration(
+    eval_id: str,
+    description: str,
+    actual_score: float,
+    expected_tier: str,
+    answer_label: str = "",
+) -> EvalResult:
+    """
+    Check that an evaluated answer lands in the expected rubric tier.
+
+    Tiers (based on HR / HM / Tech rubrics, widened by ±1.5 to absorb LLM variance):
+      superior        →  7.5 – 10.0   (rubric: 9-10)
+      satisfactory    →  5.0 –  8.5   (rubric: 6-8)
+      needs_work      →  2.5 –  6.0   (rubric: 3-5)
+      unsatisfactory  →  1.0 –  3.5   (rubric: 1-2)
+
+    Score is 1.0 when inside the range; decays linearly as the miss grows.
+    """
+    TIER_RANGES: dict[str, tuple[float, float]] = {
+        "superior":      (7.5, 10.0),
+        "satisfactory":  (5.0,  8.5),
+        "needs_work":    (2.5,  6.0),
+        "unsatisfactory":(1.0,  3.5),
+    }
+    lo, hi = TIER_RANGES.get(expected_tier, (1.0, 10.0))
+    in_range = lo <= actual_score <= hi
+
+    if in_range:
+        partial = 1.0
+    else:
+        miss = min(abs(actual_score - lo), abs(actual_score - hi))
+        partial = max(0.0, 1.0 - miss / 3.0)   # ±3 points beyond range = score 0
+
+    return EvalResult(
+        eval_id=eval_id,
+        passed=in_range,
+        score=round(partial, 3),
+        description=description,
+        details={
+            "actual_score":   actual_score,
+            "expected_tier":  expected_tier,
+            "expected_range": [lo, hi],
+            "answer_label":   answer_label,
+            "in_range":       in_range,
+        },
+    )
+
+
+def grade_faithfulness(
+    eval_id: str,
+    description: str,
+    feedback_report: dict,
+    conversation_history: list[dict],
+    fast: bool = False,
+    anthropic_client: Any = None,
+) -> EvalResult:
+    """
+    Check that claims in the feedback report are grounded in the interview transcript.
+
+    A "claim" is any verifiable statement in:
+      - top_strengths          (list of strings)
+      - improvement_areas[].observation
+      - recommendation_reason
+
+    Fast mode  — word-overlap heuristic: a claim is supported when >= 25% of its
+                 distinctive words (length >= 5) appear in the transcript.
+    Full mode  — LLM-as-judge: Claude rates each claim SUPPORTED / PARTIAL / UNSUPPORTED.
+
+    Returns score = fraction of claims that are supported (0.0 – 1.0).
+    passed = True when score >= 0.6 (at least 60% of claims are grounded).
+    """
+    # ── Extract verifiable claims ─────────────────────────────────────────────
+    claims: list[tuple[str, str]] = []   # (type, text)
+    for s in feedback_report.get("top_strengths", []):
+        if isinstance(s, str) and len(s) > 10:
+            claims.append(("strength", s))
+    for area in feedback_report.get("improvement_areas", []):
+        obs = area.get("observation", "")
+        if isinstance(obs, str) and len(obs) > 10:
+            claims.append(("observation", obs))
+    reason = feedback_report.get("recommendation_reason", "")
+    if isinstance(reason, str) and len(reason) > 10:
+        claims.append(("recommendation", reason))
+
+    if not claims:
+        return EvalResult(
+            eval_id=eval_id, passed=True, score=1.0,
+            description=description,
+            details={"note": "No verifiable claims found in feedback report"},
+        )
+
+    # ── Build a flat transcript string ────────────────────────────────────────
+    transcript = " ".join(
+        msg.get("content", "")
+        for msg in conversation_history
+        if msg.get("role") != "system"
+    ).lower()
+
+    # ── Fast: word-overlap heuristic ─────────────────────────────────────────
+    if fast:
+        STOPWORDS = {
+            "about", "their", "which", "where", "there", "could", "would",
+            "should", "these", "those", "other", "after", "while", "since",
+            "being", "during", "before", "through", "between", "answer",
+            "candidate", "question", "interview",
+        }
+
+        supported: list[dict] = []
+        unsupported: list[dict] = []
+
+        for claim_type, claim_text in claims:
+            words = {
+                w for w in re.findall(r"\b[a-z]{5,}\b", claim_text.lower())
+                if w not in STOPWORDS
+            }
+            if not words:
+                supported.append({"claim": claim_text[:80], "type": claim_type,
+                                   "note": "no_distinctive_words"})
+                continue
+            overlap = sum(1 for w in words if w in transcript)
+            ratio   = overlap / len(words)
+            entry   = {"claim": claim_text[:80], "type": claim_type,
+                       "overlap_ratio": round(ratio, 2), "words_checked": sorted(words)}
+            if ratio >= 0.25:
+                supported.append(entry)
+            else:
+                unsupported.append(entry)
+
+        faithfulness_score = len(supported) / len(claims)
+        passed = faithfulness_score >= 0.6
+
+        return EvalResult(
+            eval_id=eval_id,
+            passed=passed,
+            score=round(faithfulness_score, 3),
+            description=description,
+            details={
+                "method":             "word_overlap_heuristic",
+                "total_claims":       len(claims),
+                "faithfulness_score": round(faithfulness_score, 3),
+                "supported_claims":   supported,
+                "unsupported_claims": unsupported,
+            },
+        )
+
+    # ── Full: LLM-as-judge ────────────────────────────────────────────────────
+    try:
+        import anthropic as _anthropic
+        client = anthropic_client or _anthropic.Anthropic()
+
+        claims_text = "\n".join(
+            f"{i + 1}. [{ctype}] {ctext}"
+            for i, (ctype, ctext) in enumerate(claims)
+        )
+
+        judge_prompt = f"""You are an objective evaluator checking whether feedback claims are grounded in an interview transcript.
+
+INTERVIEW TRANSCRIPT:
+{transcript[:4000]}
+
+FEEDBACK CLAIMS TO VERIFY:
+{claims_text}
+
+For each claim determine if it is:
+- SUPPORTED   : The transcript contains clear evidence (candidate actually said or demonstrated this)
+- PARTIAL     : The transcript partially supports the claim
+- UNSUPPORTED : The claim references something not present in the transcript (hallucination)
+
+Return ONLY this JSON — no markdown fences, no explanation:
+{{
+  "faithfulness_score": <0.0 to 1.0, fraction of claims rated SUPPORTED or PARTIAL>,
+  "verdicts": [
+    {{"claim_index": 1, "verdict": "SUPPORTED"|"PARTIAL"|"UNSUPPORTED", "evidence": "<brief quote or note>"}}
+  ],
+  "summary": "<one sentence overall assessment>"
+}}"""
+
+        response = client.messages.create(
+            model="claude-3-haiku-20240307",
+            max_tokens=1024,
+            messages=[{"role": "user", "content": judge_prompt}],
+        )
+        raw = response.content[0].text.strip()
+
+        # Strip possible markdown fences
+        fence = re.search(r"```(?:json)?\s*([\s\S]+?)\s*```", raw)
+        if fence:
+            raw = fence.group(1)
+        obj_s, obj_e = raw.find("{"), raw.rfind("}")
+        if obj_s != -1 and obj_e > obj_s:
+            raw = raw[obj_s: obj_e + 1]
+
+        result_json      = json.loads(raw)
+        faithfulness_score = float(result_json.get("faithfulness_score", 0.5))
+        verdicts           = result_json.get("verdicts", [])
+        unsupported_v      = [v for v in verdicts if v.get("verdict") == "UNSUPPORTED"]
+        passed             = faithfulness_score >= 0.6
+
+        return EvalResult(
+            eval_id=eval_id,
+            passed=passed,
+            score=round(faithfulness_score, 3),
+            description=description,
+            details={
+                "method":             "llm_judge (claude-3-haiku)",
+                "total_claims":       len(claims),
+                "faithfulness_score": faithfulness_score,
+                "unsupported_claims": unsupported_v,
+                "all_verdicts":       verdicts,
+                "summary":            result_json.get("summary", ""),
+            },
+        )
+
+    except Exception as exc:
+        return EvalResult(
+            eval_id=eval_id, passed=False, score=0.0,
+            description=description, error=str(exc),
+        )

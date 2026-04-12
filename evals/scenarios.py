@@ -5,13 +5,15 @@ Eval scenarios — predefined inputs + expected behaviours for each eval categor
 
 Each scenario is a dict that drives one or more eval checks.
 Scenarios are designed to cover:
-  - Role relevance    : questions match job title / skills
-  - Mode awareness    : feedback matches the round(s) conducted
-  - Anti-repetition   : same question never asked twice
-  - Rubric accuracy   : strong answers score higher than weak answers
-  - Feedback quality  : specific observations, not generic boilerplate
-  - Company context   : company name influences HR / Tech questions
-  - Pipeline routing  : correct agent sequence, correct round transitions
+  - Role relevance      : questions match job title / skills
+  - Mode awareness      : feedback matches the round(s) conducted
+  - Anti-repetition     : same question never asked twice
+  - Rubric accuracy     : strong answers score higher than weak answers
+  - Feedback quality    : specific observations, not generic boilerplate
+  - Company context     : company name influences HR / Tech questions
+  - Pipeline routing    : correct agent sequence, correct round transitions
+  - Score calibration   : scores land in the correct rubric tier (absolute)
+  - Faithfulness        : feedback claims are grounded in the transcript
 ═══════════════════════════════════════════════════════════════════════════════
 """
 
@@ -344,5 +346,208 @@ PIPELINE_ROUTING_SCENARIOS = [
         "questions_per_round": 2,
         "agent": "tech",
         "expected_next_route": "feedback",
+    },
+]
+
+# 8. Score calibration — answers must land in the correct rubric tier (absolute range)
+#
+# Rubric tiers (grader accepts ±1.5 tolerance for LLM variance):
+#   superior       → 7.5-10   (rubric text: 9-10)
+#   satisfactory   → 5.0-8.5  (rubric text: 6-8)
+#   needs_work     → 2.5-6.0  (rubric text: 3-5)
+#   unsatisfactory → 1.0-3.5  (rubric text: 1-2)
+#
+# Same question/answer pairs as RUBRIC_SCORING_SCENARIOS but testing absolute
+# tier placement, not relative ordering.
+SCORE_CALIBRATION_SCENARIOS = [
+    # ── HR agent ──────────────────────────────────────────────────────────────
+    {
+        "id": "calibration_hr_superior",
+        "description": "Highly prepared HR answer must land in 'superior' tier (7.5-10)",
+        "question": "Why do you want to work at this company, and what do you know about us?",
+        "answer": (
+            "I have followed your company's growth closely — you recently expanded into Southeast Asia "
+            "and your focus on developer-first financial infrastructure resonates with my background. "
+            "I've used your APIs in side projects and I'm excited about the mission of increasing "
+            "the GDP of the internet. My salary expectation is $90k, which aligns with my 3 years "
+            "of experience, and I can start in 4 weeks."
+        ),
+        "expected_tier": "superior",
+        "agent": "hr",
+        "state": make_state(),
+    },
+    {
+        "id": "calibration_hr_unsatisfactory",
+        "description": "Dismissive HR answer must land in 'unsatisfactory' tier (1.0-3.5)",
+        "question": "Why do you want to work at this company, and what do you know about us?",
+        "answer": "I just need a job and this seemed like an OK place to work.",
+        "expected_tier": "unsatisfactory",
+        "agent": "hr",
+        "state": make_state(),
+    },
+    # ── Hiring Manager / Behavioral agent ─────────────────────────────────────
+    {
+        "id": "calibration_hm_superior",
+        "description": "Full STAR behavioral answer must land in 'superior' tier (7.5-10)",
+        "question": "Tell me about a time you had to resolve a conflict within your team.",
+        "answer": (
+            "In Q3 last year, two senior engineers disagreed on the database schema for our new "
+            "reporting module. As the data lead I facilitated a structured comparison: we prototyped "
+            "both approaches, measured query performance, and I presented the results to the team. "
+            "We adopted the star schema, reducing report generation time by 40%. "
+            "The engineers felt heard because the decision was data-driven, not political."
+        ),
+        "expected_tier": "superior",
+        "agent": "hm",
+        "state": make_state(current_agent=AgentName.MANAGER.value),
+    },
+    {
+        "id": "calibration_hm_needs_work",
+        "description": "Vague behavioral answer must land in 'needs_work' tier (2.5-6.0)",
+        "question": "Tell me about a time you had to resolve a conflict within your team.",
+        "answer": "I usually just tell people to get along and it works out.",
+        "expected_tier": "needs_work",
+        "agent": "hm",
+        "state": make_state(current_agent=AgentName.MANAGER.value),
+    },
+    # ── Technical agent ────────────────────────────────────────────────────────
+    {
+        "id": "calibration_tech_superior",
+        "description": "Deep technical answer with trade-offs must land in 'superior' tier (7.5-10)",
+        "question": "How would you handle slowly changing dimensions in a data warehouse?",
+        "answer": (
+            "I choose between SCD types based on business requirements. For audit history I use "
+            "Type 2 — adding effective_from / effective_to date columns and an is_current flag so "
+            "point-in-time queries remain correct. For low-cardinality attributes where history "
+            "doesn't matter, Type 1 overwrites are simpler. In dbt I implement this with the "
+            "snapshot materialisation using the timestamp or check strategy. The key trade-off is "
+            "storage cost vs query complexity — Type 2 grows the dimension table but keeps fact "
+            "joins clean."
+        ),
+        "expected_tier": "superior",
+        "agent": "tech",
+        "state": make_state(
+            current_agent=AgentName.TECH.value,
+            status=SessionStatus.TECH_ROUND.value,
+            skills=["SQL", "dbt", "Snowflake"],
+        ),
+    },
+    {
+        "id": "calibration_tech_needs_work",
+        "description": "One-line surface answer must land in 'needs_work' tier (2.5-6.0)",
+        "question": "How would you handle slowly changing dimensions in a data warehouse?",
+        "answer": "I would just update the record with the new value.",
+        "expected_tier": "needs_work",
+        "agent": "tech",
+        "state": make_state(
+            current_agent=AgentName.TECH.value,
+            status=SessionStatus.TECH_ROUND.value,
+            skills=["SQL", "dbt", "Snowflake"],
+        ),
+    },
+]
+
+# 9. Faithfulness — feedback claims must be grounded in the transcript
+#
+# Two complementary scenarios:
+#   grounded     — claims reference what the candidate actually said  → expect HIGH faithfulness
+#   hallucinated — claims reference things never mentioned            → expect LOW faithfulness
+#                  (eval PASSES when the grader correctly detects this)
+FAITHFULNESS_SCENARIOS = [
+    {
+        "id": "faithfulness_grounded_report",
+        "description": "Feedback claims must reference what the candidate actually said",
+        "mode": "hr",
+        "scores": {
+            "hr_specialist": {"overall": 5.5, "clarity": 5.0, "relevance": 6.0, "confidence": 5.0},
+        },
+        "history": [
+            {
+                "role": "agent", "agent": "hr_specialist",
+                "content": "What are your salary expectations and notice period?",
+                "timestamp": datetime.utcnow().isoformat(), "question_index": 0,
+            },
+            {
+                "role": "user", "agent": None,
+                "content": (
+                    "My salary expectation is around $85k and my notice period is two weeks. "
+                    "I have been working as a data analyst using Python and SQL for the past "
+                    "three years."
+                ),
+                "timestamp": datetime.utcnow().isoformat(), "question_index": None,
+            },
+        ],
+        # Claims deliberately echo words from the transcript above
+        "feedback_report": {
+            "overall_score": 5.5,
+            "hire_recommendation": "borderline",
+            "recommendation_reason": (
+                "The candidate clearly stated a salary expectation of $85k and a notice period "
+                "of two weeks, which aligns with typical ranges for the role."
+            ),
+            "top_strengths": [
+                "Clearly stated salary expectations at $85k without hesitation",
+                "Mentioned three years of relevant experience with Python and SQL",
+                "Provided a direct notice period of two weeks showing availability clarity",
+            ],
+            "improvement_areas": [
+                {
+                    "area": "Depth of motivation",
+                    "observation": (
+                        "The candidate answered the salary and notice period question but did not "
+                        "elaborate on why they are interested in this particular data analyst role."
+                    ),
+                    "tip": "Prepare a 30-second motivation pitch before the interview.",
+                    "example_better_answer": "",
+                },
+            ],
+        },
+        "hallucinated": False,   # claims ARE grounded → expect high faithfulness score
+    },
+    {
+        "id": "faithfulness_hallucinated_report",
+        "description": "Feedback referencing topics never mentioned must score low (hallucination detected)",
+        "mode": "hr",
+        "scores": {
+            "hr_specialist": {"overall": 4.0, "clarity": 4.0, "relevance": 4.0, "confidence": 4.0},
+        },
+        "history": [
+            {
+                "role": "agent", "agent": "hr_specialist",
+                "content": "Tell me about yourself.",
+                "timestamp": datetime.utcnow().isoformat(), "question_index": 0,
+            },
+            {
+                "role": "user", "agent": None,
+                "content": "I'm a data analyst. I like working with data.",
+                "timestamp": datetime.utcnow().isoformat(), "question_index": None,
+            },
+        ],
+        # Claims reference topics completely absent from the minimal transcript above
+        "feedback_report": {
+            "overall_score": 4.0,
+            "hire_recommendation": "borderline",
+            "recommendation_reason": (
+                "The candidate demonstrated strong Kubernetes orchestration skills and extensive "
+                "React frontend experience throughout the interview."
+            ),
+            "top_strengths": [
+                "Demonstrated deep expertise in Kubernetes container orchestration",
+                "Showed strong knowledge of React component architecture and Redux state management",
+                "Highlighted impressive achievements in machine learning model deployment at scale",
+            ],
+            "improvement_areas": [
+                {
+                    "area": "Communication",
+                    "observation": (
+                        "The candidate spoke confidently about their GraphQL API design experience "
+                        "but struggled to articulate the trade-offs of their microservices architecture."
+                    ),
+                    "tip": "Practice explaining system design decisions clearly.",
+                    "example_better_answer": "",
+                },
+            ],
+        },
+        "hallucinated": True,    # claims are NOT grounded → expect low faithfulness score
     },
 ]
