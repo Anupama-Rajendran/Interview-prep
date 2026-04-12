@@ -168,8 +168,9 @@ Return ONLY valid JSON."""
             hint="hm_evaluate",
         )
         try:
-            return json.loads(raw)
+            return self._extract_json(raw)
         except Exception:
+            logger.warning("hm_eval_parse_failed", raw=raw[:100])
             return {"clarity_score": 5, "relevance_score": 5, "confidence_score": 5,
                     "topics_covered": [], "flags": [], "improvement_tip": ""}
 

@@ -130,6 +130,24 @@ class BaseAgent(ABC):
         }
         return {"agent_memories": updated_memories}
 
+    # ── JSON parsing helper ───────────────────────────────────────────────────
+
+    def _extract_json(self, raw: str) -> dict:
+        """
+        Robustly parse JSON from a raw LLM response.
+        Claude sometimes wraps output in ```json ... ``` fences — this strips them.
+        """
+        import re, json
+        text = raw.strip()
+        fence_match = re.search(r"```(?:json)?\s*([\s\S]+?)\s*```", text)
+        if fence_match:
+            text = fence_match.group(1).strip()
+        obj_start = text.find("{")
+        obj_end   = text.rfind("}")
+        if obj_start != -1 and obj_end != -1 and obj_end > obj_start:
+            text = text[obj_start: obj_end + 1]
+        return json.loads(text)
+
     # ── Core LLM call with retry ───────────────────────────────────────────────
 
     def _call_llm(

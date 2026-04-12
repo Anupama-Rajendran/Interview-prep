@@ -36,7 +36,8 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from dotenv import load_dotenv
-load_dotenv()
+# override=True ensures the .env file wins over any blank env vars set by the shell
+load_dotenv(override=True)
 
 import structlog
 from evals.graders import (
@@ -437,8 +438,11 @@ def run_score_calibration(fast: bool = False) -> list[EvalResult]:
         try:
             eval_result = agent.evaluate_answer(state, question, answer)
 
-            # Grade all three score dimensions against the expected tier
-            dimensions = ["clarity_score", "relevance_score", "confidence_score"]
+            # Allow per-scenario dimension override (e.g. tech uses technical_depth_score)
+            dimensions = scenario.get(
+                "score_dimensions",
+                ["clarity_score", "relevance_score", "confidence_score"],
+            )
             sub_results = []
             for dim in dimensions:
                 actual = float(eval_result.get(dim, 5.0))

@@ -185,8 +185,7 @@ Return ONLY valid JSON, no explanation."""
         )
 
         try:
-            import json
-            return json.loads(raw)
+            return self._extract_json(raw)
         except Exception:
             logger.warning("hr_eval_parse_failed", raw=raw[:100])
             return {

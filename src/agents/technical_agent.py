@@ -193,8 +193,9 @@ Return ONLY valid JSON."""
             hint="tech_evaluate",
         )
         try:
-            return json.loads(raw)
+            return self._extract_json(raw)
         except Exception:
+            logger.warning("tech_eval_parse_failed", raw=raw[:100])
             return {"clarity_score": 5, "relevance_score": 5, "confidence_score": 5,
                     "technical_depth_score": 5, "topics_covered": [], "strong_topics": [],
                     "weak_topics": [], "flags": [], "model_answer_hint": ""}
